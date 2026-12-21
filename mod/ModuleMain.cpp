@@ -1,4 +1,11 @@
-// SMMWE Online - fase 1: prueba de carga y volcado de variables
+// SMMWE Online - fase 1: texto en pantalla y volcado de variables
+// Dear ImGui se compila dentro de este mismo archivo (la carpeta la copia el workflow)
+#include "imgui/imgui.cpp"
+#include "imgui/imgui_draw.cpp"
+#include "imgui/imgui_tables.cpp"
+#include "imgui/imgui_widgets.cpp"
+#include "imgui/imgui_impl_dx11.cpp"
+#pragma comment(lib, "d3d11.lib")
 #include <YYToolkit/YYTK_Shared.hpp>
 #include <windows.h>
 #include <fstream>
@@ -7,6 +14,55 @@ using namespace Aurie;
 using namespace YYTK;
 
 static YYTKInterface* g_yytk = nullptr;
+
+static std::string g_room = "?";
+static std::string g_status = "Pulsa F9 para guardar datos";
+
+static void Draw(IDXGISwapChain* swap)
+{
+	static ID3D11Device* device = nullptr;
+	static ID3D11DeviceContext* context = nullptr;
+	if (!device)
+	{
+		if (FAILED(swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device))))
+			return;
+		device->GetImmediateContext(&context);
+		ImGui::CreateContext();
+		ImGui::GetIO().IniFilename = nullptr;
+		ImGui_ImplDX11_Init(device, context);
+	}
+
+	ID3D11Texture2D* buffer = nullptr;
+	if (FAILED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&buffer))))
+		return;
+	D3D11_TEXTURE2D_DESC desc{};
+	buffer->GetDesc(&desc);
+	ID3D11RenderTargetView* target = nullptr;
+	HRESULT result = device->CreateRenderTargetView(buffer, nullptr, &target);
+	buffer->Release();
+	if (FAILED(result))
+		return;
+
+	ImGui::GetIO().DisplaySize = ImVec2((float)desc.Width, (float)desc.Height);
+	ImGui_ImplDX11_NewFrame();
+	ImGui::NewFrame();
+	std::string text = "SMMWE Online cargado\nSala: " + g_room + "\n" + g_status;
+	ImDrawList* list = ImGui::GetForegroundDrawList();
+	ImVec2 size = ImGui::CalcTextSize(text.c_str());
+	list->AddRectFilled(ImVec2(8, 8), ImVec2(24 + size.x, 24 + size.y), IM_COL32(0, 0, 0, 190), 4.0f);
+	list->AddText(ImVec2(16, 16), IM_COL32(255, 230, 0, 255), text.c_str());
+	ImGui::Render();
+
+	ID3D11RenderTargetView* oldTarget = nullptr;
+	ID3D11DepthStencilView* oldDepth = nullptr;
+	context->OMGetRenderTargets(1, &oldTarget, &oldDepth);
+	context->OMSetRenderTargets(1, &target, nullptr);
+	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+	context->OMSetRenderTargets(1, &oldTarget, oldDepth);
+	if (oldTarget) oldTarget->Release();
+	if (oldDepth) oldDepth->Release();
+	target->Release();
+}
 
 static void Log(const std::string& text)
 {
@@ -60,7 +116,8 @@ static void Dump(const char* objectName)
 
 static void FrameCallback(FWFrame& context)
 {
-	UNREFERENCED_PARAMETER(context);
+	// Se dibuja primero: asi el texto aparece aunque falle la lectura del juego
+	Draw(std::get<0>(context.Arguments()));
 	static std::string lastRoom;
 	static bool wasDown = false;
 	static unsigned frame = 0;
@@ -72,6 +129,7 @@ static void FrameCallback(FWFrame& context)
 			if (room != lastRoom)
 			{
 				lastRoom = room;
+				g_room = room;
 				Log("Sala: " + room);
 			}
 		}
@@ -84,13 +142,14 @@ static void FrameCallback(FWFrame& context)
 				"obj_levelmanager", "obj_load_level", "obj_persistent", "obj_DSM_control" })
 				Dump(name);
 			Log("---- fin ----");
-			Beep(1000, 150);
+			g_status = "Datos guardados en smmwe_online_log.txt";
 		}
 		wasDown = down;
 	}
 	catch (...)
 	{
-		Log("Error al leer el juego");
+		g_status = "Error al leer el juego";
+		Log(g_status);
 	}
 }
 
