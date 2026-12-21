@@ -114,10 +114,10 @@ static void Dump(const char* objectName)
 	}
 }
 
-static void FrameCallback(FWFrame& context)
+static void OnFrame(IDXGISwapChain* swap)
 {
 	// Se dibuja primero: asi el texto aparece aunque falle la lectura del juego
-	Draw(std::get<0>(context.Arguments()));
+	Draw(swap);
 	static std::string lastRoom;
 	static bool wasDown = false;
 	static unsigned frame = 0;
@@ -153,6 +153,45 @@ static void FrameCallback(FWFrame& context)
 	}
 }
 
+// YYToolkit 5 no engancha Present por si solo, asi que lo hacemos aqui
+using PresentFn = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
+static PresentFn g_present = nullptr;
+
+static HRESULT WINAPI HookPresent(IDXGISwapChain* swap, UINT sync, UINT flags)
+{
+	if (!g_present)
+		return S_OK;
+	OnFrame(swap);
+	return g_present(swap, sync, flags);
+}
+
+// Crea un swap chain temporal solo para saber donde esta la funcion Present
+static void* FindPresent()
+{
+	HWND window = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPED, 0, 0, 8, 8, nullptr, nullptr, nullptr, nullptr);
+	if (!window)
+		return nullptr;
+	DXGI_SWAP_CHAIN_DESC desc{};
+	desc.BufferCount = 1;
+	desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	desc.OutputWindow = window;
+	desc.SampleDesc.Count = 1;
+	desc.Windowed = TRUE;
+	IDXGISwapChain* swap = nullptr;
+	ID3D11Device* device = nullptr;
+	void* present = nullptr;
+	if (SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+		D3D11_SDK_VERSION, &desc, &swap, &device, nullptr, nullptr)))
+	{
+		present = (*reinterpret_cast<void***>(swap))[8];
+		swap->Release();
+		device->Release();
+	}
+	DestroyWindow(window);
+	return present;
+}
+
 EXPORTED AurieStatus ModuleInitialize(IN AurieModule* Module, IN const fs::path& ModulePath)
 {
 	UNREFERENCED_PARAMETER(ModulePath);
@@ -160,5 +199,15 @@ EXPORTED AurieStatus ModuleInitialize(IN AurieModule* Module, IN const fs::path&
 	if (!g_yytk)
 		return AURIE_MODULE_DEPENDENCY_NOT_RESOLVED;
 	Log("Mod cargado");
-	return g_yytk->CreateCallback(Module, EVENT_FRAME, FrameCallback, 0);
+
+	void* present = FindPresent();
+	if (!present)
+	{
+		Log("No se encontro Present");
+		return AURIE_MODULE_INITIALIZATION_FAILED;
+	}
+	AurieStatus status = MmCreateHook(Module, "SMMWE_Present", present,
+		reinterpret_cast<PVOID>(HookPresent), reinterpret_cast<PVOID*>(&g_present));
+	Log(std::string("Enganche de Present: ") + AurieStatusToString(status));
+	return status;
 }
