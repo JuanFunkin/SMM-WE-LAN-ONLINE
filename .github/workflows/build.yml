@@ -11,6 +11,9 @@ jobs:
         run: |
           git clone --branch experimental https://github.com/AurieFramework/YYToolkit yytk
           git -C yytk checkout d5cc007
+          git clone --depth 1 --branch v1.91.9b https://github.com/ocornut/imgui imgui
+          New-Item -ItemType Directory -Force yytk/ExamplePlugin/source/imgui
+          Copy-Item imgui/*.h, imgui/*.cpp, imgui/backends/imgui_impl_dx11.* yytk/ExamplePlugin/source/imgui/
           Copy-Item mod/ModuleMain.cpp yytk/ExamplePlugin/source/ModuleMain.cpp -Force
           msbuild yytk/ExamplePlugin/ExamplePlugin.vcxproj /p:Configuration=Release /p:Platform=x64
       - name: Compilar launcher
