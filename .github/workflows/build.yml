@@ -1,0 +1,30 @@
+name: Compilar
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: microsoft/setup-msbuild@v2
+      - name: Compilar mod
+        run: |
+          git clone --depth 1 --branch v5.0.0c https://github.com/AurieFramework/YYToolkit yytk
+          Copy-Item mod/ModuleMain.cpp yytk/ExamplePlugin/source/ModuleMain.cpp -Force
+          msbuild yytk/ExamplePlugin/ExamplePlugin.vcxproj /p:Configuration=Release /p:Platform=x64
+      - name: Compilar launcher
+        run: cl /nologo /O2 /EHsc /std:c++17 /DUNICODE /D_UNICODE launcher/launcher.cpp /Fe:launcher.exe /link /SUBSYSTEM:WINDOWS user32.lib
+      - name: Empaquetar
+        run: |
+          New-Item -ItemType Directory -Force out/online_tools, out/mods/aurie
+          $aurie = "https://github.com/AurieFramework/Aurie/releases/download/v2.0.2"
+          Invoke-WebRequest "$aurie/AurieCore.dll" -OutFile out/online_tools/AurieCore.dll
+          Invoke-WebRequest "$aurie/AuriePatcher.exe" -OutFile out/online_tools/AuriePatcher.exe
+          Invoke-WebRequest "https://github.com/AurieFramework/YYToolkit/releases/download/v5.0.0c/YYToolkit.dll" -OutFile out/mods/aurie/YYToolkit.dll
+          $dll = Get-ChildItem yytk -Recurse -Filter ExamplePlugin.dll | Select-Object -First 1
+          Copy-Item $dll.FullName out/mods/aurie/SMMWEOnline.dll
+          Copy-Item launcher.exe "out/SMMWE Online.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SMMWE-Online-fase1
+          path: out/
