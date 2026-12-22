@@ -1396,6 +1396,63 @@ static void DrawMenu(float u)
 	ImGui::PopStyleVar(3);
 }
 
+// Cursor propio (el diseno del usuario, 18x17 pixeles). Letras: R rojo, K negro, G gris, W blanco, . transparente
+static const char* kCursorRows[] = {
+	"..RR..............",
+	".RKKR.............",
+	"RKGGKR....RRRR....",
+	"RKGWGKRRRRKKKKR...",
+	".RKWWGKKKKGGGKKR..",
+	".RKGWWGKGGWWWGKR..",
+	"..RKGWWWWWWWWWKKR.",
+	"...RKWWWWWWWKWWKR.",
+	"..RKKKWWWWWKGWWKR.",
+	"..RKWKKWWWKGWWWKKR",
+	"..RKGWKWWWGWWWKGKR",
+	"..RKKGWWWWWWWWWGKR",
+	"...RKKGGWWWWWWGKR.",
+	"....RKKKKKWWWGKR..",
+	".....RRKKGGGGKR...",
+	".......RKKKKKR....",
+	"........RRRRR....."
+};
+static const int kCursorW = 18, kCursorH = 17;
+static const int kCursorHotX = 3, kCursorHotY = 1; // punta del cursor dentro del dibujo
+
+static ImU32 CursorColor(char c)
+{
+	switch (c)
+	{
+	case 'R': return IM_COL32(237, 28, 36, 255);
+	case 'K': return IM_COL32(0, 0, 0, 255);
+	case 'G': return IM_COL32(180, 180, 180, 255);
+	case 'W': return IM_COL32(255, 255, 255, 255);
+	}
+	return 0;
+}
+
+static void DrawGameCursor(ImDrawList* d, ImVec2 mouse, float scale)
+{
+	float px = (float)(int)(2.0f * scale + 0.5f);
+	if (px < 2.0f)
+		px = 2.0f;
+	float x0 = (float)(int)(mouse.x - kCursorHotX * px), y0 = (float)(int)(mouse.y - kCursorHotY * px);
+	for (int y = 0; y < kCursorH; y++)
+	{
+		const char* row = kCursorRows[y];
+		for (int x = 0; x < kCursorW;)
+		{
+			char c = row[x];
+			int run = 1;
+			while (x + run < kCursorW && row[x + run] == c)
+				run++;
+			if (c != '.')
+				d->AddRectFilled(ImVec2(x0 + x * px, y0 + y * px), ImVec2(x0 + (x + run) * px, y0 + (y + 1) * px), CursorColor(c));
+			x += run;
+		}
+	}
+}
+
 static void DrawUI()
 {
 	ImGuiIO& io = ImGui::GetIO();
@@ -1405,7 +1462,8 @@ static void DrawUI()
 	if (g_styleScale < scale * 0.99f || g_styleScale > scale * 1.01f)
 		ApplyStyle(scale);
 	io.FontGlobalScale = scale;
-	io.MouseDrawCursor = g_menuOpen || g_chatOpen; // el cursor del juego queda tapado por nuestra ventana
+	io.MouseDrawCursor = false;
+	bool wantCursor = g_menuOpen; // el cursor del juego queda tapado por el menu y por el boton Online LAN
 
 	// Caja de informacion arriba a la izquierda (se oculta con el menu abierto)
 	if (!g_menuOpen)
@@ -1417,17 +1475,28 @@ static void DrawUI()
 		fg->AddText(ImGui::GetFont(), fs, ImVec2(16, 16), IM_COL32(255, 230, 0, 255), info.c_str());
 	}
 
-	// Boton "Online LAN" encima de "Juego Local"
+	// Boton "Online LAN" encima de "Juego Local": icono arriba y texto abajo, como los del juego
 	if (g_room == "rm_course_world" && g_onlineReady && !g_menuOpen)
 	{
 		ImVec2 a(bw * 0.1378f, bh * 0.686f), b(bw * 0.4725f, bh * 0.853f);
 		bool hover = io.MousePos.x >= a.x && io.MousePos.x <= b.x && io.MousePos.y >= a.y && io.MousePos.y <= b.y;
-		fg->AddRectFilled(ImVec2(a.x, a.y + 4 * scale), ImVec2(b.x, b.y + 4 * scale), IM_COL32(120, 70, 10, 255), 8.0f * scale);
-		fg->AddRectFilled(a, b, hover ? IM_COL32(255, 185, 60, 255) : IM_COL32(228, 140, 30, 255), 8.0f * scale);
-		const char* label = g_role == 0 ? "Online LAN" : "Online LAN (conectado)";
-		float fs = 30.0f * scale;
+		float h = b.y - a.y, cx = (a.x + b.x) * 0.5f;
+		fg->AddRectFilled(ImVec2(a.x, a.y + 4 * scale), ImVec2(b.x, b.y + 4 * scale), IM_COL32(120, 70, 10, 255), 6.0f * scale);
+		fg->AddRectFilled(a, b, hover ? IM_COL32(246, 160, 50, 255) : IM_COL32(228, 140, 30, 255), 6.0f * scale);
+		DrawWifiIcon(fg, ImVec2(cx, a.y + h * 0.56f), 30.0f * scale, IM_COL32(255, 255, 255, 255));
+		const char* label = "Online LAN";
+		float fs = 26.0f * scale;
 		ImVec2 ts = SizedTextSize(label, fs);
-		fg->AddText(ImGui::GetFont(), fs, ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), IM_COL32(255, 255, 255, 255), label);
+		fg->AddText(ImGui::GetFont(), fs, ImVec2(cx - ts.x * 0.5f, a.y + h * 0.66f), IM_COL32(255, 255, 255, 255), label);
+		if (g_role != 0) // punto verde: ya estas en una sala
+		{
+			fg->AddCircleFilled(ImVec2(b.x - 20 * scale, a.y + 20 * scale), 9.0f * scale, IM_COL32(70, 220, 110, 255));
+			fg->AddCircle(ImVec2(b.x - 20 * scale, a.y + 20 * scale), 9.0f * scale, IM_COL32(255, 255, 255, 255), 0, 2.0f * scale);
+		}
+		if (hover)
+		{
+			wantCursor = true;
+		}
 	}
 
 	// Otros jugadores: solo el nombre, el sprite lo dibuja el propio juego
@@ -1500,6 +1569,10 @@ static void DrawUI()
 	// Menu online (pantalla completa)
 	if (g_menuOpen)
 		DrawMenu(scale);
+
+	// Cursor propio, siempre encima de todo
+	if (wantCursor)
+		DrawGameCursor(ImGui::GetForegroundDrawList(), io.MousePos, scale);
 }
 
 static void Draw(IDXGISwapChain* swap)
