@@ -1,68 +1,39 @@
-// SMMWE Online - fase 1: texto en pantalla y volcado de variables
+// SMMWE Online - fase 2: menu LAN, chat, nivel compartido y jugadores fantasma
 // Dear ImGui se compila dentro de este mismo archivo (la carpeta la copia el workflow)
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "imgui/imgui.cpp"
 #include "imgui/imgui_draw.cpp"
 #include "imgui/imgui_tables.cpp"
 #include "imgui/imgui_widgets.cpp"
 #include "imgui/imgui_impl_dx11.cpp"
 #pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "ws2_32.lib")
 #include <YYToolkit/YYTK_Shared.hpp>
 #include <windows.h>
 #include <fstream>
+#include <sstream>
 #include <string>
+#include <vector>
+#include <map>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <atomic>
+#include <memory>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 using namespace Aurie;
 using namespace YYTK;
 
 static YYTKInterface* g_yytk = nullptr;
 
 static std::string g_room = "?";
-static std::string g_status = "F9 datos | F10 guardar nivel | F11 abrir nivel guardado";
-
-static void Draw(IDXGISwapChain* swap)
-{
-	static ID3D11Device* device = nullptr;
-	static ID3D11DeviceContext* context = nullptr;
-	if (!device)
-	{
-		if (FAILED(swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device))))
-			return;
-		device->GetImmediateContext(&context);
-		ImGui::CreateContext();
-		ImGui::GetIO().IniFilename = nullptr;
-		ImGui_ImplDX11_Init(device, context);
-	}
-
-	ID3D11Texture2D* buffer = nullptr;
-	if (FAILED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&buffer))))
-		return;
-	D3D11_TEXTURE2D_DESC desc{};
-	buffer->GetDesc(&desc);
-	ID3D11RenderTargetView* target = nullptr;
-	HRESULT result = device->CreateRenderTargetView(buffer, nullptr, &target);
-	buffer->Release();
-	if (FAILED(result))
-		return;
-
-	ImGui::GetIO().DisplaySize = ImVec2((float)desc.Width, (float)desc.Height);
-	ImGui_ImplDX11_NewFrame();
-	ImGui::NewFrame();
-	std::string text = "SMMWE Online cargado\nSala: " + g_room + "\n" + g_status;
-	ImDrawList* list = ImGui::GetForegroundDrawList();
-	ImVec2 size = ImGui::CalcTextSize(text.c_str());
-	list->AddRectFilled(ImVec2(8, 8), ImVec2(24 + size.x, 24 + size.y), IM_COL32(0, 0, 0, 190), 4.0f);
-	list->AddText(ImVec2(16, 16), IM_COL32(255, 230, 0, 255), text.c_str());
-	ImGui::Render();
-
-	ID3D11RenderTargetView* oldTarget = nullptr;
-	ID3D11DepthStencilView* oldDepth = nullptr;
-	context->OMGetRenderTargets(1, &oldTarget, &oldDepth);
-	context->OMSetRenderTargets(1, &target, nullptr);
-	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-	context->OMSetRenderTargets(1, &oldTarget, oldDepth);
-	if (oldTarget) oldTarget->Release();
-	if (oldDepth) oldDepth->Release();
-	target->Release();
-}
+static std::string g_status = "F7 abre el menu online";
+static float g_bw = 1152.0f, g_bh = 648.0f; // tamano del buffer de pantalla del juego
 
 static void Log(const std::string& text)
 {
@@ -98,26 +69,369 @@ static bool Secret(const std::string& name)
 	return false;
 }
 
-static void DumpGlobals()
+static std::vector<std::string> Split(const std::string& text, char sep)
 {
-	RValue id(-5); // la constante "global" de GameMaker
-	RValue names = Call("variable_instance_get_names", { id });
-	int total = Call("array_length", { names }).ToInt32();
-	Log("== GLOBALES : " + std::to_string(total));
-	for (int i = 0; i < total; i++)
+	std::vector<std::string> parts;
+	std::string part;
+	std::istringstream stream(text);
+	while (std::getline(stream, part, sep))
+		parts.push_back(part);
+	return parts;
+}
+
+static std::string Num(double value)
+{
+	char buffer[64];
+	snprintf(buffer, sizeof(buffer), "%.2f", value);
+	return buffer;
+}
+
+static std::string Clean(std::string text, size_t maxLength)
+{
+	for (char& c : text)
+		if (c == '\t' || c == '\n' || c == '\r' || (unsigned char)c < 32)
+			c = ' ';
+	if (text.size() > maxLength)
+		text.resize(maxLength);
+	return text;
+}
+
+// ======================= RED (TCP con Winsock) =======================
+
+enum MsgType : uint8_t
+{
+	MSG_HELLO = 1,    // cliente -> anfitrion: nombre
+	MSG_WELCOME = 2,  // anfitrion -> cliente: su id
+	MSG_PLAYERS = 3,  // anfitrion -> todos: lista de jugadores
+	MSG_CHAT = 4,     // chat
+	MSG_LEVEL = 5,    // anfitrion -> clientes: nivel a abrir
+	MSG_POS = 6,      // posicion de Mario
+	MSG_BYE = 7,      // alguien se desconecto (generado en local)
+	MSG_INFO = 100,   // texto de estado (local)
+	MSG_FAIL = 101    // fallo de conexion (local)
+};
+
+struct Peer
+{
+	SOCKET sock = INVALID_SOCKET;
+	int id = 0;
+	std::string in, out;
+};
+
+struct Inbound
+{
+	int from = 0;
+	uint8_t type = 0;
+	std::string data;
+};
+
+static std::mutex g_netMx;
+static std::vector<std::unique_ptr<Peer>> g_peers;
+static std::deque<Inbound> g_inbox;
+static SOCKET g_listen = INVALID_SOCKET;
+static std::atomic<bool> g_netRun{ false };
+static std::thread* g_netThread = nullptr;
+static int g_nextId = 1;
+
+static int g_role = 0;   // 0 nada, 1 anfitrion, 2 cliente
+static int g_myId = 0;
+static std::string g_myName = "Jugador";
+static std::map<int, std::string> g_players;
+static std::string g_lastLevel;
+static const size_t kMaxPlayers = 8;
+
+static void Put32(std::string& s, uint32_t v)
+{
+	for (int i = 0; i < 4; i++)
+		s.push_back((char)((v >> (8 * i)) & 0xFF));
+}
+
+static uint32_t Get32(const char* p)
+{
+	return (uint32_t)(uint8_t)p[0] | ((uint32_t)(uint8_t)p[1] << 8) |
+		((uint32_t)(uint8_t)p[2] << 16) | ((uint32_t)(uint8_t)p[3] << 24);
+}
+
+static void QueueFrame(Peer& peer, uint8_t type, const std::string& data)
+{
+	Put32(peer.out, (uint32_t)data.size() + 1);
+	peer.out.push_back((char)type);
+	peer.out += data;
+}
+
+static void SendTo(int id, uint8_t type, const std::string& data)
+{
+	std::lock_guard<std::mutex> lock(g_netMx);
+	for (auto& peer : g_peers)
+		if (peer->id == id)
+			QueueFrame(*peer, type, data);
+}
+
+static void Broadcast(uint8_t type, const std::string& data, int except = -1)
+{
+	std::lock_guard<std::mutex> lock(g_netMx);
+	for (auto& peer : g_peers)
+		if (peer->id != except)
+			QueueFrame(*peer, type, data);
+}
+
+// Estas dos se llaman con g_netMx ya tomado, desde el hilo de red
+static void PushInbox(int from, uint8_t type, std::string data)
+{
+	g_inbox.push_back(Inbound{ from, type, std::move(data) });
+}
+
+static void PushLocal(uint8_t type, const std::string& text)
+{
+	std::lock_guard<std::mutex> lock(g_netMx);
+	PushInbox(-1, type, text);
+}
+
+static void SetNonBlocking(SOCKET s)
+{
+	u_long mode = 1;
+	ioctlsocket(s, FIONBIO, &mode);
+}
+
+static void NetLoop()
+{
+	std::vector<char> buffer(65536);
+	while (g_netRun)
 	{
-		RValue name = Call("array_get", { names, RValue(i) });
-		std::string key = name.ToString();
-		if (Secret(key))
+		fd_set readSet, writeSet;
+		FD_ZERO(&readSet);
+		FD_ZERO(&writeSet);
+		bool any = false;
+		{
+			std::lock_guard<std::mutex> lock(g_netMx);
+			if (g_listen != INVALID_SOCKET)
+			{
+				FD_SET(g_listen, &readSet);
+				any = true;
+			}
+			for (auto& peer : g_peers)
+			{
+				FD_SET(peer->sock, &readSet);
+				if (!peer->out.empty())
+					FD_SET(peer->sock, &writeSet);
+				any = true;
+			}
+		}
+		if (!any)
+		{
+			Sleep(10);
 			continue;
-		std::string value = Text(Call("variable_instance_get", { id, name }));
-		if (value.size() > 200)
-			value = value.substr(0, 200) + "...";
-		Log("  " + key + " = " + value);
+		}
+		timeval timeout{ 0, 10000 };
+		select(0, &readSet, &writeSet, nullptr, &timeout);
+
+		std::lock_guard<std::mutex> lock(g_netMx);
+		if (g_listen != INVALID_SOCKET && FD_ISSET(g_listen, &readSet))
+		{
+			SOCKET client = accept(g_listen, nullptr, nullptr);
+			if (client != INVALID_SOCKET)
+			{
+				if (g_peers.size() >= kMaxPlayers - 1)
+					closesocket(client);
+				else
+				{
+					SetNonBlocking(client);
+					BOOL nodelay = TRUE;
+					setsockopt(client, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
+					auto peer = std::make_unique<Peer>();
+					peer->sock = client;
+					peer->id = g_nextId++;
+					g_peers.push_back(std::move(peer));
+				}
+			}
+		}
+
+		for (size_t i = 0; i < g_peers.size();)
+		{
+			Peer& peer = *g_peers[i];
+			bool dead = false;
+			if (FD_ISSET(peer.sock, &readSet))
+			{
+				int got = recv(peer.sock, buffer.data(), (int)buffer.size(), 0);
+				if (got > 0)
+					peer.in.append(buffer.data(), got);
+				else if (got == 0 || WSAGetLastError() != WSAEWOULDBLOCK)
+					dead = true;
+				while (!dead && peer.in.size() >= 5)
+				{
+					uint32_t length = Get32(peer.in.data());
+					if (length == 0 || length > 64u * 1024u * 1024u)
+					{
+						dead = true;
+						break;
+					}
+					if (peer.in.size() < 4 + (size_t)length)
+						break;
+					uint8_t type = (uint8_t)peer.in[4];
+					PushInbox(peer.id, type, peer.in.substr(5, length - 1));
+					peer.in.erase(0, 4 + (size_t)length);
+				}
+			}
+			if (!dead && FD_ISSET(peer.sock, &writeSet) && !peer.out.empty())
+			{
+				int chunk = (int)(peer.out.size() < 65536 ? peer.out.size() : 65536);
+				int sent = send(peer.sock, peer.out.data(), chunk, 0);
+				if (sent > 0)
+					peer.out.erase(0, sent);
+				else if (WSAGetLastError() != WSAEWOULDBLOCK)
+					dead = true;
+			}
+			if (dead)
+			{
+				PushInbox(peer.id, MSG_BYE, "");
+				closesocket(peer.sock);
+				g_peers.erase(g_peers.begin() + i);
+			}
+			else
+				i++;
+		}
 	}
 }
 
-// ---- Prueba de nivel compartido: F10 guarda el nivel actual, F11 lo abre ----
+static void ClientThread(std::string ip, int port, std::string name)
+{
+	addrinfo hints{};
+	addrinfo* result = nullptr;
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(ip.c_str(), std::to_string(port).c_str(), &hints, &result) != 0 || !result)
+	{
+		PushLocal(MSG_FAIL, "IP no valida");
+		return;
+	}
+	SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	SetNonBlocking(sock);
+	int status = connect(sock, result->ai_addr, (int)result->ai_addrlen);
+	freeaddrinfo(result);
+	bool connected = (status == 0);
+	if (!connected && WSAGetLastError() == WSAEWOULDBLOCK)
+	{
+		for (int i = 0; i < 100 && g_netRun; i++)
+		{
+			fd_set writeSet, errorSet;
+			FD_ZERO(&writeSet);
+			FD_ZERO(&errorSet);
+			FD_SET(sock, &writeSet);
+			FD_SET(sock, &errorSet);
+			timeval timeout{ 0, 100000 };
+			if (select(0, nullptr, &writeSet, &errorSet, &timeout) > 0)
+			{
+				connected = FD_ISSET(sock, &writeSet) && !FD_ISSET(sock, &errorSet);
+				break;
+			}
+		}
+	}
+	if (!connected)
+	{
+		closesocket(sock);
+		if (g_netRun)
+			PushLocal(MSG_FAIL, "No se pudo conectar. Revisa la IP, Radmin VPN y el firewall del anfitrion.");
+		return;
+	}
+	BOOL nodelay = TRUE;
+	setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
+	{
+		std::lock_guard<std::mutex> lock(g_netMx);
+		auto peer = std::make_unique<Peer>();
+		peer->sock = sock;
+		peer->id = 0;
+		QueueFrame(*peer, MSG_HELLO, name);
+		g_peers.push_back(std::move(peer));
+		PushInbox(-1, MSG_INFO, "Conectado, esperando al anfitrion...");
+	}
+	NetLoop();
+}
+
+static void Disconnect()
+{
+	g_netRun = false;
+	if (g_netThread)
+	{
+		if (g_netThread->joinable())
+			g_netThread->join();
+		delete g_netThread;
+		g_netThread = nullptr;
+	}
+	std::lock_guard<std::mutex> lock(g_netMx);
+	for (auto& peer : g_peers)
+		closesocket(peer->sock);
+	g_peers.clear();
+	g_inbox.clear();
+	if (g_listen != INVALID_SOCKET)
+	{
+		closesocket(g_listen);
+		g_listen = INVALID_SOCKET;
+	}
+	g_role = 0;
+	g_myId = 0;
+	g_nextId = 1;
+	g_players.clear();
+	g_lastLevel.clear();
+}
+
+static bool StartHost(int port, std::string& error)
+{
+	SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (sock == INVALID_SOCKET)
+	{
+		error = "No se pudo crear el socket";
+		return false;
+	}
+	BOOL reuse = TRUE;
+	setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
+	sockaddr_in address{};
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl(INADDR_ANY);
+	address.sin_port = htons((u_short)port);
+	if (bind(sock, (sockaddr*)&address, sizeof(address)) != 0 || listen(sock, 8) != 0)
+	{
+		closesocket(sock);
+		error = "No se pudo abrir el puerto " + std::to_string(port) + " (esta en uso?)";
+		return false;
+	}
+	SetNonBlocking(sock);
+	g_listen = sock;
+	g_netRun = true;
+	g_netThread = new std::thread(NetLoop);
+	return true;
+}
+
+static void StartClient(const std::string& ip, int port, const std::string& name)
+{
+	g_netRun = true;
+	g_netThread = new std::thread(ClientThread, ip, port, name);
+}
+
+static std::string LocalIps()
+{
+	char host[256];
+	if (gethostname(host, sizeof(host)) != 0)
+		return "";
+	addrinfo hints{};
+	addrinfo* result = nullptr;
+	hints.ai_family = AF_INET;
+	std::string text;
+	if (getaddrinfo(host, nullptr, &hints, &result) == 0)
+	{
+		for (addrinfo* item = result; item; item = item->ai_next)
+		{
+			char ip[64];
+			inet_ntop(AF_INET, &((sockaddr_in*)item->ai_addr)->sin_addr, ip, sizeof(ip));
+			if (!text.empty())
+				text += "  ";
+			text += ip;
+		}
+		freeaddrinfo(result);
+	}
+	return text;
+}
+
+// ======================= NIVEL COMPARTIDO =======================
 static const char* kLevelKeys[] = { "level_id", "nm_id", "level_name", "desc", "nm_play", "intentos",
 	"number_like", "tag1_pub", "tag2_pub", "nrecord", "record", "style_course" };
 
@@ -150,33 +464,29 @@ static std::string Unescape(const std::string& in)
 	return out;
 }
 
-static std::string SaveLevel()
+// Devuelve el nivel actual como texto, o "" si no hay nivel cargado
+static std::string BuildSnapshot()
 {
 	std::string id = Text(Call("variable_global_get", { RValue("level_id") }));
 	if (id.empty() || id == "0")
-		return "No hay nivel cargado (entra a uno primero)";
-	std::ofstream file("smmwe_level_snapshot.txt", std::ios::trunc | std::ios::binary);
-	size_t playSize = 0;
+		return "";
+	std::string out;
 	for (const char* key : kLevelKeys)
 	{
 		RValue value = Call("variable_global_get", { RValue(key) });
 		bool isText = Call("is_string", { value }).ToBoolean();
 		std::string text = isText ? value.ToString() : Text(value);
-		if (std::string(key) == "nm_play")
-			playSize = text.size();
-		file << key << "\t" << (isText ? "s" : "n") << "\t" << Escape(text) << "\n";
+		out += std::string(key) + "\t" + (isText ? "s" : "n") + "\t" + Escape(text) + "\n";
 	}
-	return "Nivel " + id + " guardado (nm_play: " + std::to_string(playSize) + " car.)";
+	return out;
 }
 
-static std::string LoadLevel()
+static std::string ApplySnapshot(const std::string& data)
 {
-	std::ifstream file("smmwe_level_snapshot.txt", std::ios::binary);
-	if (!file)
-		return "No hay smmwe_level_snapshot.txt (usa F10 antes)";
+	std::istringstream stream(data);
 	std::string line;
 	int count = 0;
-	while (std::getline(file, line))
+	while (std::getline(stream, line))
 	{
 		size_t a = line.find('\t'), b = line.find('\t', a + 1);
 		if (a == std::string::npos || b == std::string::npos)
@@ -187,9 +497,49 @@ static std::string LoadLevel()
 		Call("variable_global_set", { RValue(key), value });
 		count++;
 	}
-	RValue room = Call("asset_get_index", { RValue("rm_guardabot_play") });
-	Call("room_goto", { room });
+	if (count == 0)
+		return "El nivel recibido esta vacio";
+	Call("room_goto", { Call("asset_get_index", { RValue("rm_guardabot_play") }) });
 	return "Nivel cargado (" + std::to_string(count) + " variables), entrando a la sala";
+}
+
+static std::string SaveLevel()
+{
+	std::string snap = BuildSnapshot();
+	if (snap.empty())
+		return "No hay nivel cargado (entra a uno primero)";
+	std::ofstream file("smmwe_level_snapshot.txt", std::ios::trunc | std::ios::binary);
+	file << snap;
+	return "Nivel guardado (" + std::to_string(snap.size()) + " bytes)";
+}
+
+static std::string LoadLevel()
+{
+	std::ifstream file("smmwe_level_snapshot.txt", std::ios::binary);
+	if (!file)
+		return "No hay smmwe_level_snapshot.txt (usa F10 antes)";
+	std::stringstream all;
+	all << file.rdbuf();
+	return ApplySnapshot(all.str());
+}
+
+static void DumpGlobals()
+{
+	RValue id(-5); // la constante "global" de GameMaker
+	RValue names = Call("variable_instance_get_names", { id });
+	int total = Call("array_length", { names }).ToInt32();
+	Log("== GLOBALES : " + std::to_string(total));
+	for (int i = 0; i < total; i++)
+	{
+		RValue name = Call("array_get", { names, RValue(i) });
+		std::string key = name.ToString();
+		if (Secret(key))
+			continue;
+		std::string value = Text(Call("variable_instance_get", { id, name }));
+		if (value.size() > 200)
+			value = value.substr(0, 200) + "...";
+		Log("  " + key + " = " + value);
+	}
 }
 
 static void Dump(const char* objectName)
@@ -218,16 +568,613 @@ static void Dump(const char* objectName)
 	}
 }
 
+// ======================= ESTADO DEL MOD =======================
+struct Ghost
+{
+	std::string room;
+	double x = 0, y = 0, xs = 1;
+	ULONGLONG time = 0;
+};
+
+static std::map<int, Ghost> g_ghosts;
+static std::vector<std::pair<std::string, ULONGLONG>> g_chat;
+static struct { bool ok = false; double x = 0, y = 0, w = 0, h = 0; } g_cam;
+
+static bool g_menuOpen = false, g_chatOpen = false, g_focusChat = false, g_skipChar = false;
+static char g_nameBuf[32] = "Jugador";
+static char g_ipBuf[64] = "26.";
+static char g_portBuf[8] = "25640";
+static char g_chatBuf[200] = "";
+static std::string g_localIps;
+
+static void AddChat(const std::string& text)
+{
+	g_chat.push_back({ text, GetTickCount64() });
+	if (g_chat.size() > 50)
+		g_chat.erase(g_chat.begin());
+}
+
+static void LoadConfig()
+{
+	std::ifstream file("smmwe_online.cfg");
+	std::string name, ip, port;
+	if (std::getline(file, name) && std::getline(file, ip) && std::getline(file, port))
+	{
+		snprintf(g_nameBuf, sizeof(g_nameBuf), "%s", name.c_str());
+		snprintf(g_ipBuf, sizeof(g_ipBuf), "%s", ip.c_str());
+		snprintf(g_portBuf, sizeof(g_portBuf), "%s", port.c_str());
+	}
+}
+
+static void SaveConfig()
+{
+	std::ofstream file("smmwe_online.cfg", std::ios::trunc);
+	file << g_nameBuf << "\n" << g_ipBuf << "\n" << g_portBuf << "\n";
+}
+
+static void BroadcastPlayers()
+{
+	std::string list;
+	for (auto& item : g_players)
+		list += std::to_string(item.first) + "\t" + item.second + "\n";
+	Broadcast(MSG_PLAYERS, list);
+}
+
+static void SendChat(const std::string& message)
+{
+	if (g_role == 1)
+	{
+		std::string composed = g_myName + ": " + message;
+		AddChat(composed);
+		Broadcast(MSG_CHAT, composed);
+	}
+	else if (g_role == 2)
+		SendTo(0, MSG_CHAT, message);
+}
+
+static void DoHost()
+{
+	g_myName = Clean(g_nameBuf, 20);
+	if (g_myName.empty())
+		g_myName = "Jugador";
+	int port = atoi(g_portBuf);
+	if (port < 1024 || port > 65535)
+	{
+		g_status = "Puerto no valido (usa 1024 a 65535)";
+		return;
+	}
+	SaveConfig();
+	std::string error;
+	if (!StartHost(port, error))
+	{
+		g_status = error;
+		return;
+	}
+	g_role = 1;
+	g_myId = 0;
+	g_players.clear();
+	g_players[0] = g_myName;
+	g_localIps = LocalIps();
+	g_status = "Sala creada en el puerto " + std::to_string(port) + ". Los demas se unen con tu IP de Radmin.";
+	AddChat("[Sistema] Sala creada");
+}
+
+static void DoJoin()
+{
+	g_myName = Clean(g_nameBuf, 20);
+	if (g_myName.empty())
+		g_myName = "Jugador";
+	int port = atoi(g_portBuf);
+	std::string ip = Clean(g_ipBuf, 63);
+	if (port < 1024 || port > 65535 || ip.empty())
+	{
+		g_status = "Revisa la IP y el puerto";
+		return;
+	}
+	SaveConfig();
+	g_role = 2;
+	g_players.clear();
+	g_status = "Conectando a " + ip + "...";
+	StartClient(ip, port, g_myName);
+}
+
+static void ProcessNet()
+{
+	std::deque<Inbound> items;
+	{
+		std::lock_guard<std::mutex> lock(g_netMx);
+		items.swap(g_inbox);
+	}
+	bool mustDisconnect = false;
+	for (auto& m : items)
+	{
+		switch (m.type)
+		{
+		case MSG_INFO:
+			g_status = m.data;
+			break;
+		case MSG_FAIL:
+			g_status = m.data;
+			mustDisconnect = true;
+			break;
+		case MSG_HELLO:
+			if (g_role == 1)
+			{
+				std::string name = Clean(m.data, 20);
+				if (name.empty())
+					name = "Jugador" + std::to_string(m.from);
+				g_players[m.from] = name;
+				SendTo(m.from, MSG_WELCOME, std::to_string(m.from));
+				BroadcastPlayers();
+				AddChat("[Sistema] " + name + " se unio");
+				Broadcast(MSG_CHAT, "[Sistema] " + name + " se unio");
+				if (!g_lastLevel.empty())
+					SendTo(m.from, MSG_LEVEL, g_lastLevel);
+			}
+			break;
+		case MSG_WELCOME:
+			if (g_role == 2)
+			{
+				g_myId = atoi(m.data.c_str());
+				g_status = "Conectado. Espera a que el anfitrion elija un nivel.";
+			}
+			break;
+		case MSG_PLAYERS:
+			if (g_role == 2)
+			{
+				g_players.clear();
+				for (auto& line : Split(m.data, '\n'))
+				{
+					auto parts = Split(line, '\t');
+					if (parts.size() >= 2)
+						g_players[atoi(parts[0].c_str())] = parts[1];
+				}
+			}
+			break;
+		case MSG_CHAT:
+			if (g_role == 1)
+			{
+				auto found = g_players.find(m.from);
+				std::string composed = (found != g_players.end() ? found->second : "?") + ": " + Clean(m.data, 180);
+				AddChat(composed);
+				Broadcast(MSG_CHAT, composed);
+			}
+			else if (g_role == 2)
+				AddChat(m.data);
+			break;
+		case MSG_LEVEL:
+			if (g_role == 2)
+			{
+				g_status = ApplySnapshot(m.data);
+				AddChat("[Sistema] El anfitrion eligio un nivel");
+			}
+			break;
+		case MSG_POS:
+		{
+			// de cliente a anfitrion: sala x y xs ; de anfitrion a clientes: id sala x y xs
+			auto parts = Split(m.data, '\t');
+			int id = m.from;
+			size_t offset = 0;
+			if (g_role == 2)
+			{
+				if (parts.size() < 5)
+					break;
+				id = atoi(parts[0].c_str());
+				offset = 1;
+			}
+			else if (parts.size() < 4)
+				break;
+			Ghost& ghost = g_ghosts[id];
+			ghost.room = parts[offset];
+			ghost.x = atof(parts[offset + 1].c_str());
+			ghost.y = atof(parts[offset + 2].c_str());
+			ghost.xs = atof(parts[offset + 3].c_str());
+			ghost.time = GetTickCount64();
+			if (g_role == 1)
+				Broadcast(MSG_POS, std::to_string(id) + "\t" + m.data, m.from);
+			break;
+		}
+		case MSG_BYE:
+			if (g_role == 1)
+			{
+				auto found = g_players.find(m.from);
+				if (found != g_players.end())
+				{
+					AddChat("[Sistema] " + found->second + " salio");
+					Broadcast(MSG_CHAT, "[Sistema] " + found->second + " salio");
+					g_players.erase(found);
+				}
+				g_ghosts.erase(m.from);
+				BroadcastPlayers();
+			}
+			else if (g_role == 2)
+			{
+				g_status = "Se perdio la conexion con el anfitrion";
+				mustDisconnect = true;
+			}
+			break;
+		}
+	}
+	if (mustDisconnect)
+	{
+		std::string keep = g_status;
+		Disconnect();
+		g_status = keep;
+		g_ghosts.clear();
+	}
+}
+
+// ======================= INTERFAZ (ImGui) =======================
+static WNDPROC g_oldProc = nullptr;
+static HWND g_hwnd = nullptr;
+
+// Zona del boton "Juego Local" en la pantalla de Niveles Mundiales (fracciones de la ventana)
+static bool InOnlineButton(float fx, float fy)
+{
+	return g_room == "rm_course_world" && fx >= 0.1378f && fx <= 0.4725f && fy >= 0.686f && fy <= 0.853f;
+}
+
+static ImGuiKey MapKey(WPARAM w)
+{
+	switch (w)
+	{
+	case VK_BACK: return ImGuiKey_Backspace;
+	case VK_RETURN: return ImGuiKey_Enter;
+	case VK_DELETE: return ImGuiKey_Delete;
+	case VK_LEFT: return ImGuiKey_LeftArrow;
+	case VK_RIGHT: return ImGuiKey_RightArrow;
+	case VK_UP: return ImGuiKey_UpArrow;
+	case VK_DOWN: return ImGuiKey_DownArrow;
+	case VK_HOME: return ImGuiKey_Home;
+	case VK_END: return ImGuiKey_End;
+	case VK_TAB: return ImGuiKey_Tab;
+	}
+	if (w >= 'A' && w <= 'Z')
+		return (ImGuiKey)(ImGuiKey_A + (int)(w - 'A'));
+	return ImGuiKey_None;
+}
+
+static LRESULT CALLBACK HookWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
+{
+	if (ImGui::GetCurrentContext())
+	{
+		ImGuiIO& io = ImGui::GetIO();
+		bool capture = g_menuOpen || g_chatOpen;
+		switch (msg)
+		{
+		case WM_LBUTTONDOWN:
+		case WM_LBUTTONDBLCLK:
+			if (!capture)
+			{
+				RECT rc;
+				GetClientRect(hwnd, &rc);
+				if (rc.right > 0 && rc.bottom > 0 &&
+					InOnlineButton((float)(short)LOWORD(l) / rc.right, (float)(short)HIWORD(l) / rc.bottom))
+				{
+					g_menuOpen = true;
+					return 0;
+				}
+				break;
+			}
+			io.AddMouseButtonEvent(0, true);
+			return 0;
+		case WM_LBUTTONUP:
+			if (capture) { io.AddMouseButtonEvent(0, false); return 0; }
+			break;
+		case WM_RBUTTONDOWN:
+		case WM_RBUTTONDBLCLK:
+			if (capture) { io.AddMouseButtonEvent(1, true); return 0; }
+			break;
+		case WM_RBUTTONUP:
+			if (capture) { io.AddMouseButtonEvent(1, false); return 0; }
+			break;
+		case WM_MOUSEWHEEL:
+			if (capture) { io.AddMouseWheelEvent(0.0f, (float)GET_WHEEL_DELTA_WPARAM(w) / 120.0f); return 0; }
+			break;
+		case WM_CHAR:
+			if (capture)
+			{
+				if (g_skipChar)
+					g_skipChar = false;
+				else
+					io.AddInputCharacterUTF16((ImWchar16)w);
+				return 0;
+			}
+			break;
+		case WM_KEYDOWN:
+		case WM_SYSKEYDOWN:
+		case WM_KEYUP:
+		case WM_SYSKEYUP:
+		{
+			bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+			bool repeat = (l & (1 << 30)) != 0;
+			if (!capture)
+			{
+				if (down && !repeat && w == 'T' && g_role != 0 && g_room != "rm_niveles_mundiales")
+				{
+					g_chatOpen = true;
+					g_focusChat = true;
+					g_skipChar = true;
+					return 0;
+				}
+				break;
+			}
+			if (down && w == VK_ESCAPE)
+			{
+				g_menuOpen = false;
+				g_chatOpen = false;
+				g_chatBuf[0] = 0;
+				return 0;
+			}
+			ImGuiKey key = MapKey(w);
+			if (key != ImGuiKey_None)
+				io.AddKeyEvent(key, down);
+			if (w == VK_CONTROL) io.AddKeyEvent(ImGuiMod_Ctrl, down);
+			if (w == VK_SHIFT) io.AddKeyEvent(ImGuiMod_Shift, down);
+			if (w == VK_MENU) io.AddKeyEvent(ImGuiMod_Alt, down);
+			return 0;
+		}
+		}
+	}
+	return CallWindowProcW(g_oldProc, hwnd, msg, w, l);
+}
+
+static void DrawUI()
+{
+	ImGuiIO& io = ImGui::GetIO();
+	ImDrawList* fg = ImGui::GetForegroundDrawList();
+	const float bw = g_bw, bh = g_bh;
+	const float scale = bh / 648.0f;
+	io.FontGlobalScale = 1.35f * scale;
+
+	// Caja de informacion arriba a la izquierda
+	std::string info = "SMMWE Online (F7 menu)\nSala: " + g_room + "\n" + g_status;
+	ImVec2 size = ImGui::CalcTextSize(info.c_str());
+	fg->AddRectFilled(ImVec2(8, 8), ImVec2(24 + size.x, 24 + size.y), IM_COL32(0, 0, 0, 170), 4.0f);
+	fg->AddText(ImVec2(16, 16), IM_COL32(255, 230, 0, 255), info.c_str());
+
+	// Boton "Online LAN" encima de "Juego Local"
+	if (g_room == "rm_course_world" && !g_menuOpen)
+	{
+		ImVec2 a(bw * 0.1378f, bh * 0.686f), b(bw * 0.4725f, bh * 0.853f);
+		bool hover = io.MousePos.x >= a.x && io.MousePos.x <= b.x && io.MousePos.y >= a.y && io.MousePos.y <= b.y;
+		fg->AddRectFilled(a, b, hover ? IM_COL32(255, 180, 50, 255) : IM_COL32(224, 138, 30, 255), 6.0f * scale);
+		std::string label = g_role == 0 ? "Online LAN" : "Online LAN (conectado)";
+		ImVec2 ts = ImGui::CalcTextSize(label.c_str());
+		fg->AddText(ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), IM_COL32(255, 255, 255, 255), label.c_str());
+	}
+
+	// Otros jugadores
+	if (g_role != 0 && g_cam.ok && g_cam.w > 0 && g_cam.h > 0)
+	{
+		float kx = bw / (float)g_cam.w, ky = bh / (float)g_cam.h;
+		float k = kx < ky ? kx : ky;
+		float ox = (bw - (float)g_cam.w * k) * 0.5f, oy = (bh - (float)g_cam.h * k) * 0.5f;
+		ULONGLONG now = GetTickCount64();
+		static const ImU32 colors[] = { IM_COL32(255, 80, 80, 255), IM_COL32(80, 160, 255, 255), IM_COL32(80, 220, 120, 255),
+			IM_COL32(255, 200, 60, 255), IM_COL32(200, 100, 255, 255), IM_COL32(255, 140, 200, 255), IM_COL32(120, 230, 230, 255), IM_COL32(255, 255, 255, 255) };
+		for (auto& item : g_ghosts)
+		{
+			const Ghost& ghost = item.second;
+			if (item.first == g_myId || ghost.room != g_room || now - ghost.time > 3000)
+				continue;
+			float sx = ox + (float)(ghost.x - g_cam.x) * k;
+			float sy = oy + (float)(ghost.y - g_cam.y) * k;
+			ImU32 color = colors[item.first % 8];
+			fg->AddRect(ImVec2(sx - 7 * k, sy - 26 * k), ImVec2(sx + 7 * k, sy), color, 2.0f, 0, 2.0f);
+			auto found = g_players.find(item.first);
+			std::string name = found != g_players.end() ? found->second : "?";
+			ImVec2 ts = ImGui::CalcTextSize(name.c_str());
+			fg->AddText(ImVec2(sx - ts.x * 0.5f, sy - 26 * k - ts.y - 2), color, name.c_str());
+		}
+	}
+
+	// Mensajes del chat
+	if (g_role != 0 && !g_chat.empty())
+	{
+		ULONGLONG now = GetTickCount64();
+		float y = bh * (g_chatOpen ? 0.86f : 0.94f);
+		int shown = 0;
+		for (int i = (int)g_chat.size() - 1; i >= 0 && shown < 7; i--)
+		{
+			if (!g_chatOpen && now - g_chat[i].second > 12000)
+				break;
+			ImVec2 ts = ImGui::CalcTextSize(g_chat[i].first.c_str());
+			y -= ts.y + 4;
+			fg->AddRectFilled(ImVec2(8, y - 2), ImVec2(16 + ts.x, y + ts.y + 2), IM_COL32(0, 0, 0, 150), 3.0f);
+			fg->AddText(ImVec2(12, y), IM_COL32(255, 255, 255, 255), g_chat[i].first.c_str());
+			shown++;
+		}
+	}
+
+	// Caja de escribir el chat (tecla T)
+	if (g_chatOpen)
+	{
+		ImGui::SetNextWindowPos(ImVec2(bw * 0.01f, bh * 0.97f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+		ImGui::SetNextWindowSize(ImVec2(bw * 0.55f, 0.0f));
+		ImGui::Begin("##chat", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+		if (g_focusChat)
+		{
+			ImGui::SetKeyboardFocusHere();
+			g_focusChat = false;
+		}
+		ImGui::SetNextItemWidth(-1);
+		if (ImGui::InputText("##msg", g_chatBuf, sizeof(g_chatBuf), ImGuiInputTextFlags_EnterReturnsTrue))
+		{
+			std::string message = Clean(g_chatBuf, 180);
+			if (!message.empty())
+				SendChat(message);
+			g_chatBuf[0] = 0;
+			g_chatOpen = false;
+		}
+		ImGui::End();
+	}
+
+	// Menu online
+	if (g_menuOpen)
+	{
+		ImGui::SetNextWindowPos(ImVec2(bw * 0.5f, bh * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+		ImGui::SetNextWindowSize(ImVec2(bw * 0.5f, 0.0f), ImGuiCond_Appearing);
+		if (ImGui::Begin("SMMWE Online - LAN", &g_menuOpen, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings))
+		{
+			if (g_role == 0)
+			{
+				ImGui::InputText("Nombre", g_nameBuf, sizeof(g_nameBuf));
+				ImGui::InputText("IP del anfitrion", g_ipBuf, sizeof(g_ipBuf));
+				ImGui::InputText("Puerto", g_portBuf, sizeof(g_portBuf), ImGuiInputTextFlags_CharsDecimal);
+				ImGui::Spacing();
+				if (ImGui::Button("Crear sala"))
+					DoHost();
+				ImGui::SameLine();
+				if (ImGui::Button("Unirse"))
+					DoJoin();
+				ImGui::TextWrapped("Con Radmin VPN usa la IP del anfitrion (empieza por 26.). Si eres el anfitrion, Windows puede pedir permiso del firewall: acepta.");
+			}
+			else
+			{
+				ImGui::Text(g_role == 1 ? "Eres el anfitrion" : "Conectado a la sala");
+				if (g_role == 1)
+					ImGui::TextWrapped("Tus IPs: %s", g_localIps.c_str());
+				ImGui::Separator();
+				for (auto& item : g_players)
+					ImGui::Text("%s %s", item.first == g_myId ? ">" : "-", item.second.c_str());
+				ImGui::Separator();
+				ImGui::TextWrapped("%s", g_role == 1 ? "Elige un nivel en Niveles Mundiales: los demas entran solos. T o F6 abren el chat."
+					: "Cuando el anfitrion elija un nivel, se abrira solo. T o F6 abren el chat.");
+				if (ImGui::Button("Desconectar"))
+				{
+					Disconnect();
+					g_ghosts.clear();
+					g_status = "Desconectado";
+				}
+			}
+			ImGui::Separator();
+			ImGui::TextWrapped("%s", g_status.c_str());
+		}
+		ImGui::End();
+	}
+}
+
+static void Draw(IDXGISwapChain* swap)
+{
+	static ID3D11Device* device = nullptr;
+	static ID3D11DeviceContext* context = nullptr;
+	static std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+	if (!device)
+	{
+		if (FAILED(swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device))))
+			return;
+		device->GetImmediateContext(&context);
+		ImGui::CreateContext();
+		ImGui::GetIO().IniFilename = nullptr;
+		ImGui_ImplDX11_Init(device, context);
+
+		DXGI_SWAP_CHAIN_DESC swapDesc{};
+		swap->GetDesc(&swapDesc);
+		g_hwnd = swapDesc.OutputWindow;
+		if (g_hwnd)
+			g_oldProc = (WNDPROC)SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)HookWndProc);
+	}
+
+	ID3D11Texture2D* buffer = nullptr;
+	if (FAILED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&buffer))))
+		return;
+	D3D11_TEXTURE2D_DESC desc{};
+	buffer->GetDesc(&desc);
+	ID3D11RenderTargetView* target = nullptr;
+	HRESULT result = device->CreateRenderTargetView(buffer, nullptr, &target);
+	buffer->Release();
+	if (FAILED(result))
+		return;
+
+	g_bw = (float)desc.Width;
+	g_bh = (float)desc.Height;
+	ImGuiIO& io = ImGui::GetIO();
+	io.DisplaySize = ImVec2(g_bw, g_bh);
+	auto now = std::chrono::steady_clock::now();
+	float delta = std::chrono::duration<float>(now - last).count();
+	last = now;
+	io.DeltaTime = (delta > 0.0f && delta < 0.5f) ? delta : 1.0f / 60.0f;
+
+	POINT cursor;
+	RECT client;
+	if (g_hwnd && GetCursorPos(&cursor) && ScreenToClient(g_hwnd, &cursor) && GetClientRect(g_hwnd, &client) && client.right > 0 && client.bottom > 0)
+		io.AddMousePosEvent((float)cursor.x * g_bw / (float)client.right, (float)cursor.y * g_bh / (float)client.bottom);
+
+	ImGui_ImplDX11_NewFrame();
+	ImGui::NewFrame();
+	DrawUI();
+	ImGui::Render();
+
+	ID3D11RenderTargetView* oldTarget = nullptr;
+	ID3D11DepthStencilView* oldDepth = nullptr;
+	context->OMGetRenderTargets(1, &oldTarget, &oldDepth);
+	context->OMSetRenderTargets(1, &target, nullptr);
+	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+	context->OMSetRenderTargets(1, &oldTarget, oldDepth);
+	if (oldTarget) oldTarget->Release();
+	if (oldDepth) oldDepth->Release();
+	target->Release();
+}
+
+// ======================= LOGICA POR FOTOGRAMA =======================
+static bool IsPlayRoom()
+{
+	return g_room == "rm_guardabot_play" || g_room == "rm_DSM_game";
+}
+
+static void SendPosition()
+{
+	if (g_role == 0 || !IsPlayRoom())
+		return;
+	RValue object = Call("asset_get_index", { RValue("obj_mario") });
+	if (Call("instance_number", { object }).ToInt32() < 1)
+		return;
+	RValue id = Call("instance_find", { object, RValue(0) });
+	double x = Call("variable_instance_get", { id, RValue("x") }).ToDouble();
+	double y = Call("variable_instance_get", { id, RValue("y") }).ToDouble();
+	double xs = Call("variable_instance_get", { id, RValue("image_xscale") }).ToDouble();
+	std::string data = g_room + "\t" + Num(x) + "\t" + Num(y) + "\t" + Num(xs);
+	if (g_role == 1)
+		Broadcast(MSG_POS, "0\t" + data);
+	else
+		SendTo(0, MSG_POS, data);
+}
+
+static void UpdateCamera()
+{
+	g_cam.ok = false;
+	if (!IsPlayRoom())
+		return;
+	RValue cam = Call("view_get_camera", { RValue(0) });
+	g_cam.w = Call("camera_get_view_width", { cam }).ToDouble();
+	g_cam.h = Call("camera_get_view_height", { cam }).ToDouble();
+	g_cam.x = Call("camera_get_view_x", { cam }).ToDouble();
+	g_cam.y = Call("camera_get_view_y", { cam }).ToDouble();
+	g_cam.ok = g_cam.w > 0 && g_cam.h > 0;
+}
+
+// Devuelve true una sola vez al pulsar la tecla, y solo si el juego tiene el foco
+static bool KeyEdge(int vk, bool& was)
+{
+	bool down = (GetAsyncKeyState(vk) & 0x8000) != 0 && g_hwnd && GetForegroundWindow() == g_hwnd;
+	bool edge = down && !was;
+	was = down;
+	return edge;
+}
+
 static void OnFrame(IDXGISwapChain* swap)
 {
-	// Se dibuja primero: asi el texto aparece aunque falle la lectura del juego
+	// Se dibuja primero: asi la interfaz aparece aunque falle la lectura del juego
 	Draw(swap);
 	static std::string lastRoom;
-	static bool wasDown = false, wasF10 = false, wasF11 = false;
+	static bool wasF6 = false, wasF7 = false, wasF8 = false, wasF9 = false, wasF10 = false;
 	static unsigned frame = 0;
+	static int levelCountdown = 0;
 	try
 	{
-		if (++frame % 30 == 0)
+		frame++;
+		if (frame % 10 == 0)
 		{
 			std::string room = RoomName();
 			if (room != lastRoom)
@@ -235,13 +1182,53 @@ static void OnFrame(IDXGISwapChain* swap)
 				lastRoom = room;
 				g_room = room;
 				Log("Sala: " + room);
+				if (g_role == 1)
+				{
+					if (room == "rm_guardabot_play")
+						levelCountdown = 90;
+					else
+						g_lastLevel.clear();
+				}
 			}
 		}
 
-		bool down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-		if (down && !wasDown)
+		ProcessNet();
+
+		if (g_menuOpen || g_chatOpen)
+			Call("io_clear", {});
+
+		if (levelCountdown > 0 && --levelCountdown == 0 && g_role == 1)
 		{
-			Log("---- F9 en " + RoomName() + " ----");
+			std::string snap = BuildSnapshot();
+			if (!snap.empty())
+			{
+				g_lastLevel = snap;
+				Broadcast(MSG_LEVEL, snap);
+				AddChat("[Sistema] Nivel enviado a los jugadores");
+			}
+		}
+
+		if (g_role != 0)
+		{
+			if (frame % 3 == 0)
+				SendPosition();
+			UpdateCamera();
+		}
+
+		if (KeyEdge(VK_F7, wasF7) && !g_chatOpen)
+			g_menuOpen = !g_menuOpen;
+		if (KeyEdge(VK_F6, wasF6) && g_role != 0 && !g_menuOpen)
+		{
+			g_chatOpen = true;
+			g_focusChat = true;
+		}
+		if (KeyEdge(VK_F10, wasF10))
+			g_status = SaveLevel();
+		if (KeyEdge(VK_F8, wasF8))
+			g_status = LoadLevel();
+		if (KeyEdge(VK_F9, wasF9))
+		{
+			Log("---- F9 en " + g_room + " ----");
 			DumpGlobals();
 			for (const char* name : { "obj_mario", "obj_nivelesmundiales", "obj_nm_control",
 				"obj_levelmanager", "obj_load_level", "obj_persistent", "obj_DSM_control" })
@@ -249,23 +1236,6 @@ static void OnFrame(IDXGISwapChain* swap)
 			Log("---- fin ----");
 			g_status = "Datos guardados en smmwe_online_log.txt";
 		}
-		wasDown = down;
-
-		bool f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-		if (f10 && !wasF10)
-		{
-			g_status = SaveLevel();
-			Log(g_status);
-		}
-		wasF10 = f10;
-
-		bool f11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
-		if (f11 && !wasF11)
-		{
-			g_status = LoadLevel();
-			Log(g_status);
-		}
-		wasF11 = f11;
 	}
 	catch (...)
 	{
@@ -315,11 +1285,15 @@ static void* FindPresent()
 
 EXPORTED AurieStatus ModuleInitialize(IN AurieModule* Module, IN const fs::path& ModulePath)
 {
-	UNREFERENCED_PARAMETER(ModulePath);
+	(void)ModulePath;
 	g_yytk = YYTK::GetInterface();
 	if (!g_yytk)
 		return AURIE_MODULE_DEPENDENCY_NOT_RESOLVED;
-	Log("Mod cargado");
+	Log("Mod cargado (fase 2)");
+
+	WSADATA wsa;
+	WSAStartup(MAKEWORD(2, 2), &wsa);
+	LoadConfig();
 
 	void* present = FindPresent();
 	if (!present)
