@@ -16,7 +16,7 @@ using namespace YYTK;
 static YYTKInterface* g_yytk = nullptr;
 
 static std::string g_room = "?";
-static std::string g_status = "Pulsa F9 para guardar datos";
+static std::string g_status = "F9 datos | F10 guardar nivel | F11 abrir nivel guardado";
 
 static void Draw(IDXGISwapChain* swap)
 {
@@ -117,6 +117,81 @@ static void DumpGlobals()
 	}
 }
 
+// ---- Prueba de nivel compartido: F10 guarda el nivel actual, F11 lo abre ----
+static const char* kLevelKeys[] = { "level_id", "nm_id", "level_name", "desc", "nm_play", "intentos",
+	"number_like", "tag1_pub", "tag2_pub", "nrecord", "record", "style_course" };
+
+static std::string Escape(const std::string& in)
+{
+	std::string out;
+	for (char c : in)
+	{
+		if (c == '\\') out += "\\\\";
+		else if (c == '\n') out += "\\n";
+		else if (c == '\r') out += "\\r";
+		else if (c == '\t') out += "\\t";
+		else out += c;
+	}
+	return out;
+}
+
+static std::string Unescape(const std::string& in)
+{
+	std::string out;
+	for (size_t i = 0; i < in.size(); i++)
+	{
+		if (in[i] == '\\' && i + 1 < in.size())
+		{
+			char n = in[++i];
+			out += (n == 'n') ? '\n' : (n == 'r') ? '\r' : (n == 't') ? '\t' : n;
+		}
+		else out += in[i];
+	}
+	return out;
+}
+
+static std::string SaveLevel()
+{
+	std::string id = Text(Call("variable_global_get", { RValue("level_id") }));
+	if (id.empty() || id == "0")
+		return "No hay nivel cargado (entra a uno primero)";
+	std::ofstream file("smmwe_level_snapshot.txt", std::ios::trunc | std::ios::binary);
+	size_t playSize = 0;
+	for (const char* key : kLevelKeys)
+	{
+		RValue value = Call("variable_global_get", { RValue(key) });
+		bool isText = Call("is_string", { value }).ToBoolean();
+		std::string text = isText ? value.ToString() : Text(value);
+		if (std::string(key) == "nm_play")
+			playSize = text.size();
+		file << key << "\t" << (isText ? "s" : "n") << "\t" << Escape(text) << "\n";
+	}
+	return "Nivel " + id + " guardado (nm_play: " + std::to_string(playSize) + " car.)";
+}
+
+static std::string LoadLevel()
+{
+	std::ifstream file("smmwe_level_snapshot.txt", std::ios::binary);
+	if (!file)
+		return "No hay smmwe_level_snapshot.txt (usa F10 antes)";
+	std::string line;
+	int count = 0;
+	while (std::getline(file, line))
+	{
+		size_t a = line.find('\t'), b = line.find('\t', a + 1);
+		if (a == std::string::npos || b == std::string::npos)
+			continue;
+		std::string key = line.substr(0, a), kind = line.substr(a + 1, b - a - 1);
+		std::string text = Unescape(line.substr(b + 1));
+		RValue value = (kind == "s") ? RValue(std::string_view(text)) : RValue(atof(text.c_str()));
+		Call("variable_global_set", { RValue(key), value });
+		count++;
+	}
+	RValue room = Call("asset_get_index", { RValue("rm_guardabot_play") });
+	Call("room_goto", { room });
+	return "Nivel cargado (" + std::to_string(count) + " variables), entrando a la sala";
+}
+
 static void Dump(const char* objectName)
 {
 	RValue object = Call("asset_get_index", { RValue(objectName) });
@@ -148,16 +223,10 @@ static void OnFrame(IDXGISwapChain* swap)
 	// Se dibuja primero: asi el texto aparece aunque falle la lectura del juego
 	Draw(swap);
 	static std::string lastRoom;
-	static bool wasDown = false;
+	static bool wasDown = false, wasF10 = false, wasF11 = false;
 	static unsigned frame = 0;
-	static int pendingGlobals = 0;
 	try
 	{
-		if (pendingGlobals > 0 && --pendingGlobals == 0)
-		{
-			Log("---- globales automaticas en " + RoomName() + " ----");
-			DumpGlobals();
-		}
 		if (++frame % 30 == 0)
 		{
 			std::string room = RoomName();
@@ -165,8 +234,6 @@ static void OnFrame(IDXGISwapChain* swap)
 			{
 				lastRoom = room;
 				g_room = room;
-				if (room == "rm_guardabot_play" || room == "rm_DSM" || room == "rm_course_world")
-					pendingGlobals = 120;
 				Log("Sala: " + room);
 			}
 		}
@@ -183,6 +250,22 @@ static void OnFrame(IDXGISwapChain* swap)
 			g_status = "Datos guardados en smmwe_online_log.txt";
 		}
 		wasDown = down;
+
+		bool f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+		if (f10 && !wasF10)
+		{
+			g_status = SaveLevel();
+			Log(g_status);
+		}
+		wasF10 = f10;
+
+		bool f11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+		if (f11 && !wasF11)
+		{
+			g_status = LoadLevel();
+			Log(g_status);
+		}
+		wasF11 = f11;
 	}
 	catch (...)
 	{
