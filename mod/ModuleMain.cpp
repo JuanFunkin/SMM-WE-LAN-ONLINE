@@ -107,6 +107,11 @@ enum MsgType : uint8_t
 	MSG_LEVEL = 5,    // anfitrion -> clientes: nivel a abrir
 	MSG_POS = 6,      // posicion de Mario
 	MSG_BYE = 7,      // alguien se desconecto (generado en local)
+	MSG_CONFIG = 8,   // anfitrion -> clientes: ajustes de la sala
+	MSG_SUBMIT = 9,   // cliente -> anfitrion: "elegi este nivel" (si esta permitido)
+	MSG_STATUS = 10,  // nivel en el que esta cada jugador
+	MSG_REQUEST = 11, // pedir el nivel de otro jugador (boton Ir)
+	MSG_LEVELDATA = 12, // respuesta con el nivel pedido
 	MSG_INFO = 100,   // texto de estado (local)
 	MSG_FAIL = 101    // fallo de conexion (local)
 };
@@ -138,6 +143,11 @@ static int g_myId = 0;
 static std::string g_myName = "Jugador";
 static std::map<int, std::string> g_players;
 static std::string g_lastLevel;
+static bool g_collision = false; // colision entre jugadores (la decide el anfitrion)
+static bool g_anyPick = false;   // si es true, cualquiera puede elegir el nivel de todos
+struct PlayerLevel { std::string id, name; };
+static std::map<int, PlayerLevel> g_playerLevel; // nivel actual de cada jugador
+static ULONGLONG g_suppressUntil = 0;            // evita reenviar un nivel que acabamos de recibir
 static const size_t kMaxPlayers = 8;
 
 static void Put32(std::string& s, uint32_t v)
@@ -372,6 +382,9 @@ static void Disconnect()
 	g_nextId = 1;
 	g_players.clear();
 	g_lastLevel.clear();
+	g_collision = false;
+	g_anyPick = false;
+	g_playerLevel.clear();
 }
 
 static bool StartHost(int port, std::string& error)
@@ -542,6 +555,35 @@ static void DumpGlobals()
 	}
 }
 
+// Lista que objetos hay vivos en la sala (para decidir que sincronizar: enemigos, monedas, powerups)
+static void DumpInstances()
+{
+	Log("== INSTANCIAS POR OBJETO ==");
+	for (int i = 0; i < 1500; i++)
+	{
+		std::string name = Call("object_get_name", { RValue(i) }).ToString();
+		if (name.empty() || name == "<undefined>")
+			break;
+		int count = Call("instance_number", { RValue(i) }).ToInt32();
+		if (count <= 0)
+			continue;
+		RValue inst = Call("instance_find", { RValue(i), RValue(0) });
+		std::string parent = Call("object_get_name", { Call("object_get_parent", { RValue(i) }) }).ToString();
+		std::string line = name + " x" + std::to_string(count) + " | padre=" + parent +
+			" | x=" + Text(Call("variable_instance_get", { inst, RValue("x") })) +
+			" y=" + Text(Call("variable_instance_get", { inst, RValue("y") })) + " | vars:";
+		RValue names = Call("variable_instance_get_names", { inst });
+		int total = Call("array_length", { names }).ToInt32();
+		for (int v = 0; v < total && v < 60; v++)
+		{
+			std::string key = Call("array_get", { names, RValue(v) }).ToString();
+			if (!Secret(key))
+				line += " " + key;
+		}
+		Log(line);
+	}
+}
+
 static void Dump(const char* objectName)
 {
 	RValue object = Call("asset_get_index", { RValue(objectName) });
@@ -573,6 +615,7 @@ struct Ghost
 {
 	std::string room, sprite, appliedSprite;
 	double x = 0, y = 0, xs = 1, ys = 1, image = 0;
+	double left = 0, right = 0, top = 0, bottom = 0; // caja de colision en la sala
 	ULONGLONG time = 0;
 };
 
@@ -586,6 +629,7 @@ static char g_nameBuf[32] = "Jugador";
 static char g_ipBuf[64] = "26.";
 static char g_portBuf[8] = "25640";
 static char g_chatBuf[200] = "";
+static std::string g_platformObject = "obj_solidtop"; // objeto del juego usado como suelo sobre otros jugadores
 static std::string g_localIps;
 
 static void AddChat(const std::string& text)
@@ -604,13 +648,16 @@ static void LoadConfig()
 		snprintf(g_nameBuf, sizeof(g_nameBuf), "%s", name.c_str());
 		snprintf(g_ipBuf, sizeof(g_ipBuf), "%s", ip.c_str());
 		snprintf(g_portBuf, sizeof(g_portBuf), "%s", port.c_str());
+		std::string platform;
+		if (std::getline(file, platform) && !platform.empty())
+			g_platformObject = Clean(platform, 60);
 	}
 }
 
 static void SaveConfig()
 {
 	std::ofstream file("smmwe_online.cfg", std::ios::trunc);
-	file << g_nameBuf << "\n" << g_ipBuf << "\n" << g_portBuf << "\n";
+	file << g_nameBuf << "\n" << g_ipBuf << "\n" << g_portBuf << "\n" << g_platformObject << "\n";
 }
 
 static void BroadcastPlayers()
@@ -619,6 +666,47 @@ static void BroadcastPlayers()
 	for (auto& item : g_players)
 		list += std::to_string(item.first) + "\t" + item.second + "\n";
 	Broadcast(MSG_PLAYERS, list);
+}
+
+static void SendConfig(int to = -1)
+{
+	std::string data = std::string("collision\t") + (g_collision ? "1" : "0") + "\nanypick\t" + (g_anyPick ? "1" : "0") + "\n";
+	if (to < 0)
+		Broadcast(MSG_CONFIG, data);
+	else
+		SendTo(to, MSG_CONFIG, data);
+}
+
+// Aplica un nivel recibido de otro jugador y evita que lo reenviemos como si lo hubieramos elegido nosotros
+static std::string ApplyReceivedLevel(const std::string& snapshot)
+{
+	g_suppressUntil = GetTickCount64() + 12000;
+	return ApplySnapshot(snapshot);
+}
+
+// Solo el anfitrion: atiende "quiero ir al nivel del jugador X"
+static void HostHandleRequest(int requester, int target)
+{
+	if (target == 0)
+	{
+		if (requester == 0)
+			return;
+		std::string snap = (g_room == "rm_guardabot_play") ? BuildSnapshot() : "";
+		if (snap.empty())
+			SendTo(requester, MSG_CHAT, "[Sistema] El anfitrion no esta en un nivel");
+		else
+			SendTo(requester, MSG_LEVEL, snap);
+	}
+	else
+		SendTo(target, MSG_REQUEST, std::to_string(requester));
+}
+
+static void GoToPlayer(int target)
+{
+	if (g_role == 1)
+		HostHandleRequest(0, target);
+	else if (g_role == 2)
+		SendTo(0, MSG_REQUEST, std::to_string(target));
 }
 
 static void SendChat(const std::string& message)
@@ -709,6 +797,7 @@ static void ProcessNet()
 				BroadcastPlayers();
 				AddChat("[Sistema] " + name + " se unio");
 				Broadcast(MSG_CHAT, "[Sistema] " + name + " se unio");
+				SendConfig(m.from);
 				if (!g_lastLevel.empty())
 					SendTo(m.from, MSG_LEVEL, g_lastLevel);
 			}
@@ -743,11 +832,87 @@ static void ProcessNet()
 			else if (g_role == 2)
 				AddChat(m.data);
 			break;
+		case MSG_CONFIG:
+			if (g_role == 2)
+			{
+				bool oldCollision = g_collision, oldAnyPick = g_anyPick;
+				for (auto& line : Split(m.data, '\n'))
+				{
+					auto parts = Split(line, '\t');
+					if (parts.size() < 2)
+						continue;
+					if (parts[0] == "collision") g_collision = parts[1] == "1";
+					if (parts[0] == "anypick") g_anyPick = parts[1] == "1";
+				}
+				if (oldCollision != g_collision)
+					AddChat(std::string("[Sistema] Colision entre jugadores: ") + (g_collision ? "activada" : "desactivada"));
+				if (oldAnyPick != g_anyPick)
+					AddChat(std::string("[Sistema] Cualquiera elige nivel: ") + (g_anyPick ? "si" : "no"));
+			}
+			break;
 		case MSG_LEVEL:
 			if (g_role == 2)
 			{
-				g_status = ApplySnapshot(m.data);
-				AddChat("[Sistema] El anfitrion eligio un nivel");
+				g_status = ApplyReceivedLevel(m.data);
+				AddChat("[Sistema] Se abrio un nivel");
+			}
+			break;
+		case MSG_SUBMIT:
+			if (g_role == 1 && g_anyPick && !m.data.empty())
+			{
+				auto found = g_players.find(m.from);
+				std::string who = found != g_players.end() ? found->second : "Alguien";
+				g_lastLevel = m.data;
+				Broadcast(MSG_LEVEL, m.data, m.from);
+				AddChat("[Sistema] " + who + " eligio un nivel");
+				Broadcast(MSG_CHAT, "[Sistema] " + who + " eligio un nivel");
+				g_status = ApplyReceivedLevel(m.data);
+			}
+			break;
+		case MSG_STATUS:
+		{
+			// cliente -> anfitrion: "idNivel \t nombre" ; anfitrion -> clientes: "id \t idNivel \t nombre"
+			auto parts = Split(m.data, '\t');
+			size_t offset = (g_role == 2) ? 1 : 0;
+			int id = (g_role == 2) ? (parts.empty() ? -1 : atoi(parts[0].c_str())) : m.from;
+			if (id < 0)
+				break;
+			PlayerLevel info;
+			info.id = parts.size() > offset ? parts[offset] : "";
+			info.name = parts.size() > offset + 1 ? parts[offset + 1] : "";
+			g_playerLevel[id] = info;
+			if (g_role == 1)
+				Broadcast(MSG_STATUS, std::to_string(id) + "\t" + m.data, m.from);
+			break;
+		}
+		case MSG_REQUEST:
+			if (g_role == 1)
+				HostHandleRequest(m.from, atoi(m.data.c_str()));
+			else if (g_role == 2)
+			{
+				std::string snap = (g_room == "rm_guardabot_play") ? BuildSnapshot() : "";
+				SendTo(0, MSG_LEVELDATA, m.data + "\t" + snap);
+			}
+			break;
+		case MSG_LEVELDATA:
+			if (g_role == 1)
+			{
+				size_t tab = m.data.find('\t');
+				if (tab == std::string::npos)
+					break;
+				int to = atoi(m.data.substr(0, tab).c_str());
+				std::string snap = m.data.substr(tab + 1);
+				if (snap.empty())
+				{
+					if (to == 0)
+						AddChat("[Sistema] Ese jugador ya no esta en un nivel");
+					else
+						SendTo(to, MSG_CHAT, "[Sistema] Ese jugador ya no esta en un nivel");
+				}
+				else if (to == 0)
+					g_status = ApplyReceivedLevel(snap);
+				else
+					SendTo(to, MSG_LEVEL, snap);
 			}
 			break;
 		case MSG_POS:
@@ -761,7 +926,7 @@ static void ProcessNet()
 				id = parts.empty() ? -1 : atoi(parts[0].c_str());
 				offset = 1;
 			}
-			if (parts.size() < offset + 7 || id < 0)
+			if (parts.size() < offset + 11 || id < 0)
 				break;
 			Ghost& ghost = g_ghosts[id];
 			ghost.room = parts[offset];
@@ -771,6 +936,10 @@ static void ProcessNet()
 			ghost.ys = atof(parts[offset + 4].c_str());
 			ghost.sprite = parts[offset + 5];
 			ghost.image = atof(parts[offset + 6].c_str());
+			ghost.left = atof(parts[offset + 7].c_str());
+			ghost.right = atof(parts[offset + 8].c_str());
+			ghost.top = atof(parts[offset + 9].c_str());
+			ghost.bottom = atof(parts[offset + 10].c_str());
 			ghost.time = GetTickCount64();
 			if (g_role == 1)
 				Broadcast(MSG_POS, std::to_string(id) + "\t" + m.data, m.from);
@@ -787,6 +956,7 @@ static void ProcessNet()
 					g_players.erase(found);
 				}
 				g_ghosts.erase(m.from);
+				g_playerLevel.erase(m.from);
 				BroadcastPlayers();
 			}
 			else if (g_role == 2)
@@ -1153,8 +1323,44 @@ static void DrawUI()
 					ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r, p.y + ImGui::GetTextLineHeight() * 0.5f), r, kPlayerColors[item.first % 8]);
 					ImGui::SetCursorPosX(ImGui::GetCursorPosX() + r * 2 + 12.0f * scale);
 					ImGui::Text("%s%s", item.second.c_str(), item.first == g_myId ? "  (tu)" : "");
+					auto level = g_playerLevel.find(item.first);
+					if (level != g_playerLevel.end() && !level->second.id.empty())
+					{
+						ImGui::SameLine();
+						ImGui::TextColored(soft, "- %s", level->second.name.empty() ? level->second.id.c_str() : level->second.name.c_str());
+						auto mine = g_playerLevel.find(g_myId);
+						bool sameLevel = mine != g_playerLevel.end() && mine->second.id == level->second.id;
+						if (item.first != g_myId && !sameLevel)
+						{
+							ImGui::SameLine(full - 70.0f * scale);
+							ImGui::PushID(item.first);
+							if (BigButton("Ir", teal, ImVec2(70.0f * scale, 40.0f * scale)))
+								GoToPlayer(item.first);
+							ImGui::PopID();
+						}
+					}
 				}
 				ImGui::Separator();
+				if (g_role == 1)
+				{
+					if (ImGui::Checkbox("Colision entre jugadores", &g_collision))
+					{
+						SendConfig();
+						AddChat(std::string("[Sistema] Colision entre jugadores: ") + (g_collision ? "activada" : "desactivada"));
+					}
+				}
+				else
+					ImGui::TextColored(soft, "Colision entre jugadores: %s", g_collision ? "activada" : "desactivada");
+				if (g_role == 1)
+				{
+					if (ImGui::Checkbox("Cualquiera puede elegir el nivel", &g_anyPick))
+					{
+						SendConfig();
+						AddChat(std::string("[Sistema] Cualquiera elige nivel: ") + (g_anyPick ? "si" : "no"));
+					}
+				}
+				else
+					ImGui::TextColored(soft, "Cualquiera elige nivel: %s", g_anyPick ? "si" : "no");
 				ImGui::TextColored(soft, "%s", g_role == 1 ? "Elige un nivel en Niveles Mundiales y los demas entraran solos. T o F6 abren el chat."
 					: "Cuando el anfitrion elija un nivel se abrira solo. T o F6 abren el chat.");
 				ImGui::Spacing();
@@ -1269,17 +1475,37 @@ static void SendPosition()
 {
 	if (g_role == 0 || !IsPlayRoom())
 		return;
-	RValue object = Call("asset_get_index", { RValue("obj_mario") });
-	if (Call("instance_number", { object }).ToInt32() < 1)
-		return;
+	// Al morir el juego usa otro objeto para la animacion; si existe, se manda ese en vez de Mario
+	RValue object = Call("asset_get_index", { RValue("obj_deadmario") });
+	bool dead = object.ToInt32() >= 0 && Call("instance_number", { object }).ToInt32() > 0;
+	if (!dead)
+	{
+		object = Call("asset_get_index", { RValue("obj_mario") });
+		if (Call("instance_number", { object }).ToInt32() < 1)
+			return;
+	}
 	RValue id = Call("instance_find", { object, RValue(0) });
+	static bool loggedDeath = false;
+	if (dead && !loggedDeath)
+	{
+		loggedDeath = true;
+		Log("---- animacion de muerte detectada ----");
+		Dump("obj_deadmario");
+	}
 	double x = Call("variable_instance_get", { id, RValue("x") }).ToDouble();
 	double y = Call("variable_instance_get", { id, RValue("y") }).ToDouble();
 	double xs = Call("variable_instance_get", { id, RValue("image_xscale") }).ToDouble();
 	double ys = Call("variable_instance_get", { id, RValue("image_yscale") }).ToDouble();
 	double image = Call("variable_instance_get", { id, RValue("image_index") }).ToDouble();
+	double bl = Call("variable_instance_get", { id, RValue("bbox_left") }).ToDouble();
+	double br = Call("variable_instance_get", { id, RValue("bbox_right") }).ToDouble();
+	double bt = Call("variable_instance_get", { id, RValue("bbox_top") }).ToDouble();
+	double bb = Call("variable_instance_get", { id, RValue("bbox_bottom") }).ToDouble();
+	if (dead)
+		bl = br = bt = bb = 0; // un jugador muerto no choca ni sirve de plataforma
 	std::string sprite = Call("sprite_get_name", { Call("variable_instance_get", { id, RValue("sprite_index") }) }).ToString();
-	std::string data = g_room + "\t" + Num(x) + "\t" + Num(y) + "\t" + Num(xs) + "\t" + Num(ys) + "\t" + sprite + "\t" + Num(image);
+	std::string data = g_room + "\t" + Num(x) + "\t" + Num(y) + "\t" + Num(xs) + "\t" + Num(ys) + "\t" + sprite + "\t" + Num(image) +
+		"\t" + Num(bl) + "\t" + Num(br) + "\t" + Num(bt) + "\t" + Num(bb);
 	if (g_role == 1)
 		Broadcast(MSG_POS, "0\t" + data);
 	else
@@ -1360,6 +1586,132 @@ static void UpdateGhosts()
 	}
 }
 
+// Colision simple: si tu Mario se mete dentro de otro jugador, se te saca hacia el lado por donde viniste
+static void ApplyCollision()
+{
+	if (g_role == 0 || !g_collision || !IsPlayRoom())
+		return;
+	RValue object = Call("asset_get_index", { RValue("obj_mario") });
+	if (Call("instance_number", { object }).ToInt32() < 1)
+		return;
+	RValue id = Call("instance_find", { object, RValue(0) });
+	double x = Call("variable_instance_get", { id, RValue("x") }).ToDouble();
+	double left = Call("variable_instance_get", { id, RValue("bbox_left") }).ToDouble();
+	double right = Call("variable_instance_get", { id, RValue("bbox_right") }).ToDouble();
+	double top = Call("variable_instance_get", { id, RValue("bbox_top") }).ToDouble();
+	double bottom = Call("variable_instance_get", { id, RValue("bbox_bottom") }).ToDouble();
+	ULONGLONG now = GetTickCount64();
+	bool moved = false;
+	for (auto& item : g_ghosts)
+	{
+		const Ghost& ghost = item.second;
+		if (item.first == g_myId || ghost.room != g_room || now - ghost.time > 500)
+			continue;
+		double overlapX = (right < ghost.right ? right : ghost.right) - (left > ghost.left ? left : ghost.left);
+		double overlapY = (bottom < ghost.bottom ? bottom : ghost.bottom) - (top > ghost.top ? top : ghost.top);
+		// Si solo se tocan los pies con la cabeza del otro, no se bloquea de lado
+		if (overlapX <= 0 || overlapY <= 6)
+			continue;
+		double push = ((left + right) * 0.5 < (ghost.left + ghost.right) * 0.5) ? -overlapX : overlapX;
+		x += push;
+		left += push;
+		right += push;
+		moved = true;
+	}
+	if (moved)
+		Call("variable_instance_set", { id, RValue("x"), RValue(x) });
+}
+
+// Con la colision activada, cada jugador remoto lleva encima una plataforma invisible del juego,
+// asi tu Mario puede pararse y saltar sobre el con la fisica normal.
+static std::map<int, RValue> g_platforms;
+static std::string g_platformsRoom;
+
+static double InstanceValue(const RValue& inst, const char* name)
+{
+	return Call("variable_instance_get", { inst, RValue(name) }).ToDouble();
+}
+
+static void DestroyPlatforms()
+{
+	for (auto& item : g_platforms)
+		if (Call("instance_exists", { item.second }).ToBoolean())
+			Call("instance_destroy", { item.second });
+	g_platforms.clear();
+}
+
+static void UpdatePlatforms()
+{
+	if (g_role == 0 || !g_collision || !IsPlayRoom())
+	{
+		if (!g_platforms.empty())
+		{
+			if (g_room == g_platformsRoom)
+				DestroyPlatforms();
+			else
+				g_platforms.clear();
+		}
+		return;
+	}
+	if (g_platformsRoom != g_room)
+	{
+		g_platforms.clear(); // al cambiar de sala se destruyen solas
+		g_platformsRoom = g_room;
+	}
+	RValue object = Call("asset_get_index", { RValue(g_platformObject) });
+	if (object.ToInt32() < 0)
+	{
+		g_status = "No existe el objeto " + g_platformObject + " (cambialo en smmwe_online.cfg)";
+		return;
+	}
+	ULONGLONG now = GetTickCount64();
+	for (auto& item : g_ghosts)
+	{
+		int id = item.first;
+		const Ghost& ghost = item.second;
+		bool visible = id != g_myId && ghost.room == g_room && now - ghost.time < 500 && ghost.right > ghost.left;
+		auto found = g_platforms.find(id);
+		if (found != g_platforms.end() && !Call("instance_exists", { found->second }).ToBoolean())
+		{
+			g_platforms.erase(found);
+			found = g_platforms.end();
+		}
+		if (!visible)
+		{
+			if (found != g_platforms.end())
+			{
+				Call("instance_destroy", { found->second });
+				g_platforms.erase(found);
+			}
+			continue;
+		}
+		if (found == g_platforms.end())
+		{
+			RValue inst = Call("instance_create_depth", { RValue(ghost.left), RValue(ghost.top), RValue(0), object });
+			Call("variable_instance_set", { inst, RValue("visible"), RValue(false) });
+			g_platforms[id] = inst;
+			found = g_platforms.find(id);
+		}
+		RValue inst = found->second;
+
+		// Se estira la plataforma hasta el ancho del jugador y se deja delgada
+		double width = InstanceValue(inst, "bbox_right") - InstanceValue(inst, "bbox_left") + 1;
+		double wanted = ghost.right - ghost.left + 1;
+		if (width > 0 && (width - wanted > 1 || wanted - width > 1))
+			Call("variable_instance_set", { inst, RValue("image_xscale"), RValue(InstanceValue(inst, "image_xscale") * wanted / width) });
+		double height = InstanceValue(inst, "bbox_bottom") - InstanceValue(inst, "bbox_top") + 1;
+		if (height > 0 && (height - 6 > 1 || 6 - height > 1))
+			Call("variable_instance_set", { inst, RValue("image_yscale"), RValue(InstanceValue(inst, "image_yscale") * 6 / height) });
+
+		// Se coloca con su borde superior izquierdo sobre la caja del jugador
+		double x = InstanceValue(inst, "x") + (ghost.left - InstanceValue(inst, "bbox_left"));
+		double y = InstanceValue(inst, "y") + (ghost.top - InstanceValue(inst, "bbox_top"));
+		Call("variable_instance_set", { inst, RValue("x"), RValue(x) });
+		Call("variable_instance_set", { inst, RValue("y"), RValue(y) });
+		Call("variable_instance_set", { inst, RValue("visible"), RValue(false) });
+	}
+}
+
 static void UpdateCamera()
 {
 	g_cam.ok = false;
@@ -1401,11 +1753,11 @@ static void OnFrame(IDXGISwapChain* swap)
 				lastRoom = room;
 				g_room = room;
 				Log("Sala: " + room);
-				if (g_role == 1)
+				if (g_role != 0)
 				{
 					if (room == "rm_guardabot_play")
 						levelCountdown = 90;
-					else
+					else if (g_role == 1)
 						g_lastLevel.clear();
 				}
 			}
@@ -1416,21 +1768,54 @@ static void OnFrame(IDXGISwapChain* swap)
 		if (g_menuOpen || g_chatOpen)
 			Call("io_clear", {});
 
-		if (levelCountdown > 0 && --levelCountdown == 0 && g_role == 1)
+		if (levelCountdown > 0 && --levelCountdown == 0 && g_role != 0)
 		{
 			std::string snap = BuildSnapshot();
 			if (!snap.empty())
 			{
-				g_lastLevel = snap;
-				Broadcast(MSG_LEVEL, snap);
-				AddChat("[Sistema] Nivel enviado a los jugadores");
+				bool received = GetTickCount64() < g_suppressUntil; // lo acabamos de recibir de otro
+				if (g_role == 1)
+				{
+					g_lastLevel = snap;
+					if (!received)
+					{
+						Broadcast(MSG_LEVEL, snap);
+						AddChat("[Sistema] Nivel enviado a los jugadores");
+					}
+				}
+				else if (g_anyPick && !received)
+				{
+					SendTo(0, MSG_SUBMIT, snap);
+					AddChat("[Sistema] Nivel enviado a los demas");
+				}
 			}
 		}
 
+		// Cada segundo se avisa en que nivel estamos (para el boton "Ir")
+		if (g_role != 0 && frame % 60 == 0)
+		{
+			std::string levelId, levelName;
+			if (g_room == "rm_guardabot_play")
+			{
+				levelId = Clean(Text(Call("variable_global_get", { RValue("level_id") })), 24);
+				levelName = Clean(Text(Call("variable_global_get", { RValue("level_name") })), 40);
+				if (levelId == "0")
+					levelId.clear();
+			}
+			g_playerLevel[g_myId] = PlayerLevel{ levelId, levelName };
+			std::string data = levelId + "\t" + levelName;
+			if (g_role == 1)
+				Broadcast(MSG_STATUS, "0\t" + data);
+			else
+				SendTo(0, MSG_STATUS, data);
+		}
+
+		UpdatePlatforms();
 		if (g_role != 0)
 		{
 			if (frame % 3 == 0)
 				SendPosition();
+			ApplyCollision();
 			UpdateCamera();
 			UpdateGhosts();
 		}
@@ -1450,8 +1835,9 @@ static void OnFrame(IDXGISwapChain* swap)
 		{
 			Log("---- F9 en " + g_room + " ----");
 			DumpGlobals();
+			DumpInstances();
 			for (const char* name : { "obj_mario", "obj_nivelesmundiales", "obj_nm_control",
-				"obj_levelmanager", "obj_load_level", "obj_persistent", "obj_DSM_control" })
+				"obj_levelmanager", "obj_load_level", "obj_persistent", "obj_DSM_control", "obj_deadmario" })
 				Dump(name);
 			Log("---- fin ----");
 			g_status = "Datos guardados en smmwe_online_log.txt";
