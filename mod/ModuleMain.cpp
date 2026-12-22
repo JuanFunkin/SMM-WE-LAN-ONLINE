@@ -571,16 +571,17 @@ static void Dump(const char* objectName)
 // ======================= ESTADO DEL MOD =======================
 struct Ghost
 {
-	std::string room;
-	double x = 0, y = 0, xs = 1;
+	std::string room, sprite, appliedSprite;
+	double x = 0, y = 0, xs = 1, ys = 1, image = 0;
 	ULONGLONG time = 0;
 };
 
 static std::map<int, Ghost> g_ghosts;
+static std::map<int, RValue> g_elements; // elementos de sprite de cada jugador remoto
 static std::vector<std::pair<std::string, ULONGLONG>> g_chat;
 static struct { bool ok = false; double x = 0, y = 0, w = 0, h = 0; } g_cam;
 
-static bool g_menuOpen = false, g_chatOpen = false, g_focusChat = false, g_skipChar = false;
+static bool g_menuOpen = false, g_chatOpen = false, g_focusChat = false;
 static char g_nameBuf[32] = "Jugador";
 static char g_ipBuf[64] = "26.";
 static char g_portBuf[8] = "25640";
@@ -751,24 +752,25 @@ static void ProcessNet()
 			break;
 		case MSG_POS:
 		{
-			// de cliente a anfitrion: sala x y xs ; de anfitrion a clientes: id sala x y xs
+			// de cliente a anfitrion: sala x y xs ys sprite img ; de anfitrion a clientes: id + lo mismo
 			auto parts = Split(m.data, '\t');
 			int id = m.from;
 			size_t offset = 0;
 			if (g_role == 2)
 			{
-				if (parts.size() < 5)
-					break;
-				id = atoi(parts[0].c_str());
+				id = parts.empty() ? -1 : atoi(parts[0].c_str());
 				offset = 1;
 			}
-			else if (parts.size() < 4)
+			if (parts.size() < offset + 7 || id < 0)
 				break;
 			Ghost& ghost = g_ghosts[id];
 			ghost.room = parts[offset];
 			ghost.x = atof(parts[offset + 1].c_str());
 			ghost.y = atof(parts[offset + 2].c_str());
 			ghost.xs = atof(parts[offset + 3].c_str());
+			ghost.ys = atof(parts[offset + 4].c_str());
+			ghost.sprite = parts[offset + 5];
+			ghost.image = atof(parts[offset + 6].c_str());
 			ghost.time = GetTickCount64();
 			if (g_role == 1)
 				Broadcast(MSG_POS, std::to_string(id) + "\t" + m.data, m.from);
@@ -807,6 +809,7 @@ static void ProcessNet()
 // ======================= INTERFAZ (ImGui) =======================
 static WNDPROC g_oldProc = nullptr;
 static HWND g_hwnd = nullptr;
+static ULONGLONG g_skipCharUntil = 0;
 
 // Zona del boton "Juego Local" en la pantalla de Niveles Mundiales (fracciones de la ventana)
 static bool InOnlineButton(float fx, float fy)
@@ -859,14 +862,16 @@ static LRESULT CALLBACK HookWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 			io.AddMouseButtonEvent(0, true);
 			return 0;
 		case WM_LBUTTONUP:
-			if (capture) { io.AddMouseButtonEvent(0, false); return 0; }
+			io.AddMouseButtonEvent(0, false); // siempre, para que no quede "pulsado"
+			if (capture) return 0;
 			break;
 		case WM_RBUTTONDOWN:
 		case WM_RBUTTONDBLCLK:
 			if (capture) { io.AddMouseButtonEvent(1, true); return 0; }
 			break;
 		case WM_RBUTTONUP:
-			if (capture) { io.AddMouseButtonEvent(1, false); return 0; }
+			io.AddMouseButtonEvent(1, false);
+			if (capture) return 0;
 			break;
 		case WM_MOUSEWHEEL:
 			if (capture) { io.AddMouseWheelEvent(0.0f, (float)GET_WHEEL_DELTA_WPARAM(w) / 120.0f); return 0; }
@@ -874,8 +879,9 @@ static LRESULT CALLBACK HookWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 		case WM_CHAR:
 			if (capture)
 			{
-				if (g_skipChar)
-					g_skipChar = false;
+				// Descarta solo la "t" de la tecla que abrio el chat
+				if ((w == 't' || w == 'T') && GetTickCount64() < g_skipCharUntil)
+					g_skipCharUntil = 0;
 				else
 					io.AddInputCharacterUTF16((ImWchar16)w);
 				return 0;
@@ -888,18 +894,29 @@ static LRESULT CALLBACK HookWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 		{
 			bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
 			bool repeat = (l & (1 << 30)) != 0;
+			if (!down)
+			{
+				// Las teclas soltadas siempre se avisan, si no la interfaz cree que siguen pulsadas
+				ImGuiKey key = MapKey(w);
+				if (key != ImGuiKey_None) io.AddKeyEvent(key, false);
+				if (w == VK_CONTROL) io.AddKeyEvent(ImGuiMod_Ctrl, false);
+				if (w == VK_SHIFT) io.AddKeyEvent(ImGuiMod_Shift, false);
+				if (w == VK_MENU) io.AddKeyEvent(ImGuiMod_Alt, false);
+				if (capture) return 0;
+				break;
+			}
 			if (!capture)
 			{
-				if (down && !repeat && w == 'T' && g_role != 0 && g_room != "rm_niveles_mundiales")
+				if (!repeat && w == 'T' && g_role != 0 && g_room != "rm_niveles_mundiales")
 				{
 					g_chatOpen = true;
 					g_focusChat = true;
-					g_skipChar = true;
+					g_skipCharUntil = GetTickCount64() + 150;
 					return 0;
 				}
 				break;
 			}
-			if (down && w == VK_ESCAPE)
+			if (w == VK_ESCAPE)
 			{
 				g_menuOpen = false;
 				g_chatOpen = false;
@@ -908,15 +925,73 @@ static LRESULT CALLBACK HookWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 			}
 			ImGuiKey key = MapKey(w);
 			if (key != ImGuiKey_None)
-				io.AddKeyEvent(key, down);
-			if (w == VK_CONTROL) io.AddKeyEvent(ImGuiMod_Ctrl, down);
-			if (w == VK_SHIFT) io.AddKeyEvent(ImGuiMod_Shift, down);
-			if (w == VK_MENU) io.AddKeyEvent(ImGuiMod_Alt, down);
+				io.AddKeyEvent(key, true);
+			if (w == VK_CONTROL) io.AddKeyEvent(ImGuiMod_Ctrl, true);
+			if (w == VK_SHIFT) io.AddKeyEvent(ImGuiMod_Shift, true);
+			if (w == VK_MENU) io.AddKeyEvent(ImGuiMod_Alt, true);
 			return 0;
 		}
 		}
 	}
 	return CallWindowProcW(g_oldProc, hwnd, msg, w, l);
+}
+
+static ImVec4 Rgb(int r, int g, int b, int a = 255)
+{
+	return ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f);
+}
+
+static const ImU32 kPlayerColors[] = { IM_COL32(255, 80, 80, 255), IM_COL32(80, 160, 255, 255), IM_COL32(80, 220, 120, 255),
+	IM_COL32(255, 200, 60, 255), IM_COL32(200, 100, 255, 255), IM_COL32(255, 140, 200, 255), IM_COL32(120, 230, 230, 255), IM_COL32(255, 255, 255, 255) };
+
+static float g_styleScale = 0.0f;
+
+// Colores y formas parecidos a los menus del juego
+static void ApplyStyle(float scale)
+{
+	ImGuiStyle& st = ImGui::GetStyle();
+	st = ImGuiStyle();
+	ImGui::StyleColorsDark(&st);
+	st.WindowRounding = 18; st.FrameRounding = 12; st.GrabRounding = 8; st.PopupRounding = 10;
+	st.WindowBorderSize = 0; st.FrameBorderSize = 0;
+	st.WindowPadding = ImVec2(30, 26); st.FramePadding = ImVec2(16, 12); st.ItemSpacing = ImVec2(14, 16);
+	st.MouseCursorScale = 1.6f;
+	st.Colors[ImGuiCol_WindowBg] = Rgb(14, 30, 66, 248);
+	st.Colors[ImGuiCol_Text] = Rgb(255, 255, 255);
+	st.Colors[ImGuiCol_FrameBg] = Rgb(8, 18, 44);
+	st.Colors[ImGuiCol_FrameBgHovered] = Rgb(18, 40, 86);
+	st.Colors[ImGuiCol_FrameBgActive] = Rgb(24, 52, 108);
+	st.Colors[ImGuiCol_TextSelectedBg] = Rgb(48, 191, 160, 140);
+	st.Colors[ImGuiCol_Separator] = Rgb(60, 90, 150, 120);
+	st.ScaleAllSizes(scale);
+	g_styleScale = scale;
+}
+
+static bool BigButton(const char* label, ImVec4 color, ImVec2 size)
+{
+	ImVec4 hover(color.x + 0.12f > 1 ? 1 : color.x + 0.12f, color.y + 0.12f > 1 ? 1 : color.y + 0.12f,
+		color.z + 0.12f > 1 ? 1 : color.z + 0.12f, 1.0f);
+	ImVec4 active(color.x * 0.8f, color.y * 0.8f, color.z * 0.8f, 1.0f);
+	ImGui::PushStyleColor(ImGuiCol_Button, color);
+	ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hover);
+	ImGui::PushStyleColor(ImGuiCol_ButtonActive, active);
+	bool pressed = ImGui::Button(label, size);
+	ImGui::PopStyleColor(3);
+	if (ImGui::IsItemHovered())
+		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+	return pressed;
+}
+
+static void CenteredText(const char* text, ImVec4 color)
+{
+	float width = ImGui::CalcTextSize(text).x;
+	ImGui::SetCursorPosX((ImGui::GetWindowWidth() - width) * 0.5f);
+	ImGui::TextColored(color, "%s", text);
+}
+
+static ImVec2 SizedTextSize(const char* text, float size)
+{
+	return ImGui::GetFont()->CalcTextSizeA(size, 100000.0f, 0.0f, text);
 }
 
 static void DrawUI()
@@ -925,47 +1000,53 @@ static void DrawUI()
 	ImDrawList* fg = ImGui::GetForegroundDrawList();
 	const float bw = g_bw, bh = g_bh;
 	const float scale = bh / 648.0f;
-	io.FontGlobalScale = 1.35f * scale;
+	if (g_styleScale < scale * 0.99f || g_styleScale > scale * 1.01f)
+		ApplyStyle(scale);
+	io.FontGlobalScale = scale;
+	io.MouseDrawCursor = g_menuOpen || g_chatOpen; // el cursor del juego queda tapado por nuestra ventana
 
 	// Caja de informacion arriba a la izquierda
-	std::string info = "SMMWE Online (F7 menu)\nSala: " + g_room + "\n" + g_status;
-	ImVec2 size = ImGui::CalcTextSize(info.c_str());
-	fg->AddRectFilled(ImVec2(8, 8), ImVec2(24 + size.x, 24 + size.y), IM_COL32(0, 0, 0, 170), 4.0f);
-	fg->AddText(ImVec2(16, 16), IM_COL32(255, 230, 0, 255), info.c_str());
+	{
+		std::string info = "SMMWE Online - F7: menu\nSala: " + g_room + "\n" + g_status;
+		float fs = 17.0f * scale;
+		ImVec2 size = SizedTextSize(info.c_str(), fs);
+		fg->AddRectFilled(ImVec2(8, 8), ImVec2(24 + size.x, 24 + size.y), IM_COL32(0, 0, 0, 150), 6.0f);
+		fg->AddText(ImGui::GetFont(), fs, ImVec2(16, 16), IM_COL32(255, 230, 0, 255), info.c_str());
+	}
 
 	// Boton "Online LAN" encima de "Juego Local"
 	if (g_room == "rm_course_world" && !g_menuOpen)
 	{
 		ImVec2 a(bw * 0.1378f, bh * 0.686f), b(bw * 0.4725f, bh * 0.853f);
 		bool hover = io.MousePos.x >= a.x && io.MousePos.x <= b.x && io.MousePos.y >= a.y && io.MousePos.y <= b.y;
-		fg->AddRectFilled(a, b, hover ? IM_COL32(255, 180, 50, 255) : IM_COL32(224, 138, 30, 255), 6.0f * scale);
-		std::string label = g_role == 0 ? "Online LAN" : "Online LAN (conectado)";
-		ImVec2 ts = ImGui::CalcTextSize(label.c_str());
-		fg->AddText(ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), IM_COL32(255, 255, 255, 255), label.c_str());
+		fg->AddRectFilled(ImVec2(a.x, a.y + 4 * scale), ImVec2(b.x, b.y + 4 * scale), IM_COL32(120, 70, 10, 255), 8.0f * scale);
+		fg->AddRectFilled(a, b, hover ? IM_COL32(255, 185, 60, 255) : IM_COL32(228, 140, 30, 255), 8.0f * scale);
+		const char* label = g_role == 0 ? "Online LAN" : "Online LAN (conectado)";
+		float fs = 30.0f * scale;
+		ImVec2 ts = SizedTextSize(label, fs);
+		fg->AddText(ImGui::GetFont(), fs, ImVec2((a.x + b.x - ts.x) * 0.5f, (a.y + b.y - ts.y) * 0.5f), IM_COL32(255, 255, 255, 255), label);
 	}
 
-	// Otros jugadores
+	// Otros jugadores: solo el nombre, el sprite lo dibuja el propio juego
 	if (g_role != 0 && g_cam.ok && g_cam.w > 0 && g_cam.h > 0)
 	{
 		float kx = bw / (float)g_cam.w, ky = bh / (float)g_cam.h;
 		float k = kx < ky ? kx : ky;
 		float ox = (bw - (float)g_cam.w * k) * 0.5f, oy = (bh - (float)g_cam.h * k) * 0.5f;
 		ULONGLONG now = GetTickCount64();
-		static const ImU32 colors[] = { IM_COL32(255, 80, 80, 255), IM_COL32(80, 160, 255, 255), IM_COL32(80, 220, 120, 255),
-			IM_COL32(255, 200, 60, 255), IM_COL32(200, 100, 255, 255), IM_COL32(255, 140, 200, 255), IM_COL32(120, 230, 230, 255), IM_COL32(255, 255, 255, 255) };
 		for (auto& item : g_ghosts)
 		{
 			const Ghost& ghost = item.second;
 			if (item.first == g_myId || ghost.room != g_room || now - ghost.time > 3000)
 				continue;
-			float sx = ox + (float)(ghost.x - g_cam.x) * k;
-			float sy = oy + (float)(ghost.y - g_cam.y) * k;
-			ImU32 color = colors[item.first % 8];
-			fg->AddRect(ImVec2(sx - 7 * k, sy - 26 * k), ImVec2(sx + 7 * k, sy), color, 2.0f, 0, 2.0f);
 			auto found = g_players.find(item.first);
 			std::string name = found != g_players.end() ? found->second : "?";
-			ImVec2 ts = ImGui::CalcTextSize(name.c_str());
-			fg->AddText(ImVec2(sx - ts.x * 0.5f, sy - 26 * k - ts.y - 2), color, name.c_str());
+			float fs = 18.0f * scale;
+			ImVec2 ts = SizedTextSize(name.c_str(), fs);
+			float sx = ox + (float)(ghost.x - g_cam.x) * k;
+			float sy = oy + (float)(ghost.y - g_cam.y) * k - 34.0f * k;
+			fg->AddRectFilled(ImVec2(sx - ts.x * 0.5f - 6, sy - 2), ImVec2(sx + ts.x * 0.5f + 6, sy + ts.y + 2), IM_COL32(0, 0, 0, 150), 6.0f);
+			fg->AddText(ImGui::GetFont(), fs, ImVec2(sx - ts.x * 0.5f, sy), kPlayerColors[item.first % 8], name.c_str());
 		}
 	}
 
@@ -973,27 +1054,29 @@ static void DrawUI()
 	if (g_role != 0 && !g_chat.empty())
 	{
 		ULONGLONG now = GetTickCount64();
-		float y = bh * (g_chatOpen ? 0.86f : 0.94f);
+		float fs = 20.0f * scale;
+		float y = bh * (g_chatOpen ? 0.84f : 0.94f);
 		int shown = 0;
 		for (int i = (int)g_chat.size() - 1; i >= 0 && shown < 7; i--)
 		{
 			if (!g_chatOpen && now - g_chat[i].second > 12000)
 				break;
-			ImVec2 ts = ImGui::CalcTextSize(g_chat[i].first.c_str());
-			y -= ts.y + 4;
-			fg->AddRectFilled(ImVec2(8, y - 2), ImVec2(16 + ts.x, y + ts.y + 2), IM_COL32(0, 0, 0, 150), 3.0f);
-			fg->AddText(ImVec2(12, y), IM_COL32(255, 255, 255, 255), g_chat[i].first.c_str());
+			ImVec2 ts = SizedTextSize(g_chat[i].first.c_str(), fs);
+			y -= ts.y + 6;
+			fg->AddRectFilled(ImVec2(8, y - 3), ImVec2(20 + ts.x, y + ts.y + 3), IM_COL32(8, 18, 44, 200), 8.0f);
+			fg->AddText(ImGui::GetFont(), fs, ImVec2(14, y), IM_COL32(255, 255, 255, 255), g_chat[i].first.c_str());
 			shown++;
 		}
 	}
 
-	// Caja de escribir el chat (tecla T)
+	// Caja de escribir el chat (T o F6)
 	if (g_chatOpen)
 	{
-		ImGui::SetNextWindowPos(ImVec2(bw * 0.01f, bh * 0.97f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
-		ImGui::SetNextWindowSize(ImVec2(bw * 0.55f, 0.0f));
+		ImGui::SetNextWindowPos(ImVec2(bw * 0.01f, bh * 0.98f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
+		ImGui::SetNextWindowSize(ImVec2(bw * 0.6f, 0.0f), ImGuiCond_Always);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14 * scale, 12 * scale));
 		ImGui::Begin("##chat", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
-		if (g_focusChat)
+		if (g_focusChat || !ImGui::IsAnyItemActive())
 		{
 			ImGui::SetKeyboardFocusHere();
 			g_focusChat = false;
@@ -1008,48 +1091,88 @@ static void DrawUI()
 			g_chatOpen = false;
 		}
 		ImGui::End();
+		ImGui::PopStyleVar();
 	}
 
 	// Menu online
 	if (g_menuOpen)
 	{
-		ImGui::SetNextWindowPos(ImVec2(bw * 0.5f, bh * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-		ImGui::SetNextWindowSize(ImVec2(bw * 0.5f, 0.0f), ImGuiCond_Appearing);
-		if (ImGui::Begin("SMMWE Online - LAN", &g_menuOpen, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings))
+		ImGui::SetNextWindowPos(ImVec2(bw * 0.5f, bh * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+		ImGui::SetNextWindowSize(ImVec2(bw * 0.62f, 0.0f), ImGuiCond_Always);
+		ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+			ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings;
+		if (ImGui::Begin("##menu", nullptr, flags))
 		{
+			const ImVec4 teal = Rgb(48, 191, 160), purple = Rgb(139, 74, 232), pink = Rgb(208, 48, 112),
+				slate = Rgb(70, 90, 140), amber = Rgb(255, 200, 70), soft = Rgb(150, 190, 235);
+			const float full = ImGui::GetContentRegionAvail().x;
+			const float spacing = ImGui::GetStyle().ItemSpacing.x;
+			const ImVec2 half((full - spacing) * 0.5f, 62.0f * scale);
+
+			ImVec2 origin = ImGui::GetCursorPos();
+			ImGui::SetWindowFontScale(1.5f);
+			CenteredText("ONLINE LAN", Rgb(255, 255, 255));
+			ImGui::SetWindowFontScale(1.0f);
+			ImVec2 below = ImGui::GetCursorPos();
+			ImGui::SetCursorPos(ImVec2(origin.x + full - 50.0f * scale, origin.y - 8.0f * scale));
+			if (BigButton("X", pink, ImVec2(50.0f * scale, 50.0f * scale)))
+				g_menuOpen = false;
+			ImGui::SetCursorPos(below);
+			CenteredText("Juega con tus amigos por Radmin VPN", soft);
+			ImGui::Separator();
+
 			if (g_role == 0)
 			{
-				ImGui::InputText("Nombre", g_nameBuf, sizeof(g_nameBuf));
-				ImGui::InputText("IP del anfitrion", g_ipBuf, sizeof(g_ipBuf));
-				ImGui::InputText("Puerto", g_portBuf, sizeof(g_portBuf), ImGuiInputTextFlags_CharsDecimal);
+				ImGui::TextColored(soft, "Tu nombre");
+				ImGui::SetNextItemWidth(-1);
+				ImGui::InputText("##name", g_nameBuf, sizeof(g_nameBuf));
+				ImGui::TextColored(soft, "IP del anfitrion (empieza por 26.)");
+				ImGui::SetNextItemWidth(-1);
+				ImGui::InputText("##ip", g_ipBuf, sizeof(g_ipBuf));
+				ImGui::TextColored(soft, "Puerto");
+				ImGui::SetNextItemWidth(160.0f * scale);
+				ImGui::InputText("##port", g_portBuf, sizeof(g_portBuf), ImGuiInputTextFlags_CharsDecimal);
 				ImGui::Spacing();
-				if (ImGui::Button("Crear sala"))
+				if (BigButton("Crear sala", teal, half))
 					DoHost();
 				ImGui::SameLine();
-				if (ImGui::Button("Unirse"))
+				if (BigButton("Unirse", purple, half))
 					DoJoin();
-				ImGui::TextWrapped("Con Radmin VPN usa la IP del anfitrion (empieza por 26.). Si eres el anfitrion, Windows puede pedir permiso del firewall: acepta.");
+				ImGui::TextColored(soft, "Si creas la sala, Windows puede pedir permiso en el firewall: acepta.");
 			}
 			else
 			{
-				ImGui::Text(g_role == 1 ? "Eres el anfitrion" : "Conectado a la sala");
-				if (g_role == 1)
-					ImGui::TextWrapped("Tus IPs: %s", g_localIps.c_str());
-				ImGui::Separator();
+				ImGui::TextColored(amber, "%s", g_role == 1 ? "Eres el anfitrion" : "Conectado a la sala");
+				if (g_role == 1 && !g_localIps.empty())
+					ImGui::TextColored(soft, "Tus IPs: %s", g_localIps.c_str());
+				ImGui::Spacing();
 				for (auto& item : g_players)
-					ImGui::Text("%s %s", item.first == g_myId ? ">" : "-", item.second.c_str());
+				{
+					ImVec2 p = ImGui::GetCursorScreenPos();
+					float r = 9.0f * scale;
+					ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r, p.y + ImGui::GetTextLineHeight() * 0.5f), r, kPlayerColors[item.first % 8]);
+					ImGui::SetCursorPosX(ImGui::GetCursorPosX() + r * 2 + 12.0f * scale);
+					ImGui::Text("%s%s", item.second.c_str(), item.first == g_myId ? "  (tu)" : "");
+				}
 				ImGui::Separator();
-				ImGui::TextWrapped("%s", g_role == 1 ? "Elige un nivel en Niveles Mundiales: los demas entran solos. T o F6 abren el chat."
-					: "Cuando el anfitrion elija un nivel, se abrira solo. T o F6 abren el chat.");
-				if (ImGui::Button("Desconectar"))
+				ImGui::TextColored(soft, "%s", g_role == 1 ? "Elige un nivel en Niveles Mundiales y los demas entraran solos. T o F6 abren el chat."
+					: "Cuando el anfitrion elija un nivel se abrira solo. T o F6 abren el chat.");
+				ImGui::Spacing();
+				if (BigButton("Desconectar", pink, half))
 				{
 					Disconnect();
 					g_ghosts.clear();
+					g_elements.clear();
 					g_status = "Desconectado";
 				}
+				ImGui::SameLine();
+				if (BigButton("Cerrar", slate, half))
+					g_menuOpen = false;
 			}
 			ImGui::Separator();
+			ImGui::PushStyleColor(ImGuiCol_Text, amber);
 			ImGui::TextWrapped("%s", g_status.c_str());
+			ImGui::PopStyleColor();
 		}
 		ImGui::End();
 	}
@@ -1059,6 +1182,7 @@ static void Draw(IDXGISwapChain* swap)
 {
 	static ID3D11Device* device = nullptr;
 	static ID3D11DeviceContext* context = nullptr;
+	static bool wasCapture = false;
 	static std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
 	if (!device)
 	{
@@ -1066,7 +1190,17 @@ static void Draw(IDXGISwapChain* swap)
 			return;
 		device->GetImmediateContext(&context);
 		ImGui::CreateContext();
-		ImGui::GetIO().IniFilename = nullptr;
+		ImGuiIO& startIo = ImGui::GetIO();
+		startIo.IniFilename = nullptr;
+		// Fuente del juego si esta; si no, una de Windows
+		ImFontConfig fontConfig;
+		fontConfig.OversampleH = 1;
+		fontConfig.OversampleV = 1;
+		ImFont* font = startIo.Fonts->AddFontFromFileTTF("font_as.ttf", 24.0f, &fontConfig, startIo.Fonts->GetGlyphRangesDefault());
+		if (!font)
+			font = startIo.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 24.0f, nullptr, startIo.Fonts->GetGlyphRangesDefault());
+		if (!font)
+			startIo.Fonts->AddFontDefault();
 		ImGui_ImplDX11_Init(device, context);
 
 		DXGI_SWAP_CHAIN_DESC swapDesc{};
@@ -1095,6 +1229,14 @@ static void Draw(IDXGISwapChain* swap)
 	float delta = std::chrono::duration<float>(now - last).count();
 	last = now;
 	io.DeltaTime = (delta > 0.0f && delta < 0.5f) ? delta : 1.0f / 60.0f;
+
+	// Al abrir o cerrar menu/chat se sueltan todas las teclas para que no se queden "pegadas"
+	bool capture = g_menuOpen || g_chatOpen;
+	if (capture != wasCapture)
+	{
+		io.ClearInputKeys();
+		wasCapture = capture;
+	}
 
 	POINT cursor;
 	RECT client;
@@ -1134,11 +1276,88 @@ static void SendPosition()
 	double x = Call("variable_instance_get", { id, RValue("x") }).ToDouble();
 	double y = Call("variable_instance_get", { id, RValue("y") }).ToDouble();
 	double xs = Call("variable_instance_get", { id, RValue("image_xscale") }).ToDouble();
-	std::string data = g_room + "\t" + Num(x) + "\t" + Num(y) + "\t" + Num(xs);
+	double ys = Call("variable_instance_get", { id, RValue("image_yscale") }).ToDouble();
+	double image = Call("variable_instance_get", { id, RValue("image_index") }).ToDouble();
+	std::string sprite = Call("sprite_get_name", { Call("variable_instance_get", { id, RValue("sprite_index") }) }).ToString();
+	std::string data = g_room + "\t" + Num(x) + "\t" + Num(y) + "\t" + Num(xs) + "\t" + Num(ys) + "\t" + sprite + "\t" + Num(image);
 	if (g_role == 1)
 		Broadcast(MSG_POS, "0\t" + data);
 	else
 		SendTo(0, MSG_POS, data);
+}
+
+// Los otros jugadores se dibujan como sprites reales en una capa del propio juego
+static std::string g_elementsRoom;
+static const char* kGhostLayer = "smmwe_online_ghosts";
+
+static void UpdateGhosts()
+{
+	if (!IsPlayRoom())
+	{
+		g_elements.clear();
+		return;
+	}
+	if (g_elementsRoom != g_room)
+	{
+		g_elements.clear(); // al cambiar de sala la capa desaparece
+		g_elementsRoom = g_room;
+	}
+	ULONGLONG now = GetTickCount64();
+	for (auto& item : g_ghosts)
+	{
+		int id = item.first;
+		Ghost& ghost = item.second;
+		bool visible = id != g_myId && ghost.room == g_room && now - ghost.time < 3000;
+		auto found = g_elements.find(id);
+		bool layerOk = Call("layer_exists", { RValue(kGhostLayer) }).ToBoolean();
+		if (found != g_elements.end() && (!layerOk ||
+			!Call("layer_sprite_exists", { RValue(kGhostLayer), found->second }).ToBoolean()))
+		{
+			g_elements.erase(found);
+			found = g_elements.end();
+		}
+		if (!visible)
+		{
+			if (found != g_elements.end())
+			{
+				Call("layer_sprite_destroy", { found->second });
+				g_elements.erase(found);
+			}
+			continue;
+		}
+		RValue sprite = Call("asset_get_index", { RValue(ghost.sprite) });
+		if (sprite.ToInt32() < 0)
+			continue;
+		if (found == g_elements.end())
+		{
+			if (!layerOk)
+			{
+				double depth = 0;
+				RValue object = Call("asset_get_index", { RValue("obj_mario") });
+				if (Call("instance_number", { object }).ToInt32() > 0)
+					depth = Call("variable_instance_get", { Call("instance_find", { object, RValue(0) }), RValue("depth") }).ToDouble();
+				Call("layer_create", { RValue(depth), RValue(kGhostLayer) });
+			}
+			RValue element = Call("layer_sprite_create", { RValue(kGhostLayer), RValue(ghost.x), RValue(ghost.y), sprite });
+			Call("layer_sprite_speed", { element, RValue(0.0) });
+			Call("layer_sprite_alpha", { element, RValue(0.75) });
+			g_elements[id] = element;
+			ghost.appliedSprite = ghost.sprite;
+			found = g_elements.find(id);
+		}
+		RValue element = found->second;
+		if (ghost.appliedSprite != ghost.sprite)
+		{
+			Call("layer_sprite_change", { element, sprite });
+			Call("layer_sprite_speed", { element, RValue(0.0) });
+			ghost.appliedSprite = ghost.sprite;
+		}
+		Call("layer_sprite_x", { element, RValue(ghost.x) });
+		Call("layer_sprite_y", { element, RValue(ghost.y) });
+		Call("layer_sprite_xscale", { element, RValue(ghost.xs) });
+		Call("layer_sprite_yscale", { element, RValue(ghost.ys) });
+		Call("layer_sprite_index", { element, RValue(ghost.image) });
+	}
 }
 
 static void UpdateCamera()
@@ -1174,7 +1393,7 @@ static void OnFrame(IDXGISwapChain* swap)
 	try
 	{
 		frame++;
-		if (frame % 10 == 0)
+		if (frame % 2 == 0)
 		{
 			std::string room = RoomName();
 			if (room != lastRoom)
@@ -1213,6 +1432,7 @@ static void OnFrame(IDXGISwapChain* swap)
 			if (frame % 3 == 0)
 				SendPosition();
 			UpdateCamera();
+			UpdateGhosts();
 		}
 
 		if (KeyEdge(VK_F7, wasF7) && !g_chatOpen)
