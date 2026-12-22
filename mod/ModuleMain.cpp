@@ -90,6 +90,33 @@ static std::string RoomName()
 	return Call("room_get_name", { room }).ToString();
 }
 
+static bool Secret(const std::string& name)
+{
+	for (const char* word : { "token", "pass", "secret", "auth" })
+		if (name.find(word) != std::string::npos)
+			return true;
+	return false;
+}
+
+static void DumpGlobals()
+{
+	RValue id(-5); // la constante "global" de GameMaker
+	RValue names = Call("variable_instance_get_names", { id });
+	int total = Call("array_length", { names }).ToInt32();
+	Log("== GLOBALES : " + std::to_string(total));
+	for (int i = 0; i < total; i++)
+	{
+		RValue name = Call("array_get", { names, RValue(i) });
+		std::string key = name.ToString();
+		if (Secret(key))
+			continue;
+		std::string value = Text(Call("variable_instance_get", { id, name }));
+		if (value.size() > 200)
+			value = value.substr(0, 200) + "...";
+		Log("  " + key + " = " + value);
+	}
+}
+
 static void Dump(const char* objectName)
 {
 	RValue object = Call("asset_get_index", { RValue(objectName) });
@@ -107,6 +134,8 @@ static void Dump(const char* objectName)
 	for (int i = 0; i < total; i++)
 	{
 		RValue name = Call("array_get", { names, RValue(i) });
+		if (Secret(name.ToString()))
+			continue;
 		std::string value = Text(Call("variable_instance_get", { id, name }));
 		if (value.size() > 200)
 			value = value.substr(0, 200) + "...";
@@ -121,8 +150,14 @@ static void OnFrame(IDXGISwapChain* swap)
 	static std::string lastRoom;
 	static bool wasDown = false;
 	static unsigned frame = 0;
+	static int pendingGlobals = 0;
 	try
 	{
+		if (pendingGlobals > 0 && --pendingGlobals == 0)
+		{
+			Log("---- globales automaticas en " + RoomName() + " ----");
+			DumpGlobals();
+		}
 		if (++frame % 30 == 0)
 		{
 			std::string room = RoomName();
@@ -130,6 +165,8 @@ static void OnFrame(IDXGISwapChain* swap)
 			{
 				lastRoom = room;
 				g_room = room;
+				if (room == "rm_guardabot_play" || room == "rm_DSM" || room == "rm_course_world")
+					pendingGlobals = 120;
 				Log("Sala: " + room);
 			}
 		}
@@ -138,6 +175,7 @@ static void OnFrame(IDXGISwapChain* swap)
 		if (down && !wasDown)
 		{
 			Log("---- F9 en " + RoomName() + " ----");
+			DumpGlobals();
 			for (const char* name : { "obj_mario", "obj_nivelesmundiales", "obj_nm_control",
 				"obj_levelmanager", "obj_load_level", "obj_persistent", "obj_DSM_control" })
 				Dump(name);
