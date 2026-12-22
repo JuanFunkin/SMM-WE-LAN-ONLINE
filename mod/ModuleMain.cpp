@@ -1340,7 +1340,7 @@ static void UpdateGhosts()
 			}
 			RValue element = Call("layer_sprite_create", { RValue(kGhostLayer), RValue(ghost.x), RValue(ghost.y), sprite });
 			Call("layer_sprite_speed", { element, RValue(0.0) });
-			Call("layer_sprite_alpha", { element, RValue(0.75) });
+			Call("layer_sprite_alpha", { element, RValue(1.0) });
 			g_elements[id] = element;
 			ghost.appliedSprite = ghost.sprite;
 			found = g_elements.find(id);
