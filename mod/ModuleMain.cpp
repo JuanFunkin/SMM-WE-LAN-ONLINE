@@ -631,6 +631,8 @@ static char g_portBuf[8] = "25640";
 static char g_chatBuf[200] = "";
 static std::string g_platformObject = "obj_solidtop"; // objeto del juego usado como suelo sobre otros jugadores
 static std::string g_localIps;
+static bool g_onlineReady = false;      // el boton "Online LAN" solo se muestra cuando los botones del juego ya estan a la vista
+static ULONGLONG g_roomEnteredAt = 0;   // cuando entramos a la sala actual
 
 static void AddChat(const std::string& text)
 {
@@ -984,7 +986,7 @@ static ULONGLONG g_skipCharUntil = 0;
 // Zona del boton "Juego Local" en la pantalla de Niveles Mundiales (fracciones de la ventana)
 static bool InOnlineButton(float fx, float fy)
 {
-	return g_room == "rm_course_world" && fx >= 0.1378f && fx <= 0.4725f && fy >= 0.686f && fy <= 0.853f;
+	return g_room == "rm_course_world" && g_onlineReady && fx >= 0.1378f && fx <= 0.4725f && fy >= 0.686f && fy <= 0.853f;
 }
 
 static ImGuiKey MapKey(WPARAM w)
@@ -1164,6 +1166,236 @@ static ImVec2 SizedTextSize(const char* text, float size)
 	return ImGui::GetFont()->CalcTextSizeA(size, 100000.0f, 0.0f, text);
 }
 
+// ======================= MENU ONLINE (estilo pantalla completa) =======================
+static bool IsPlayRoom();
+static const ImU32 kOrange = IM_COL32(219, 122, 0, 255);
+static const ImU32 kNavy = IM_COL32(27, 31, 94, 255);
+static const ImU32 kYellow = IM_COL32(255, 204, 0, 255);
+static const ImU32 kYellowHover = IM_COL32(255, 222, 70, 255);
+static const ImU32 kYellowShadow = IM_COL32(168, 118, 0, 255);
+static const ImU32 kBrown = IM_COL32(88, 30, 14, 255);
+static const ImU32 kMaroon = IM_COL32(110, 30, 34, 255);
+static const ImU32 kWhite = IM_COL32(255, 255, 255, 255);
+static const ImU32 kSoftWhite = IM_COL32(255, 240, 200, 255);
+
+static void DrawWifiIcon(ImDrawList* d, ImVec2 c, float s, ImU32 col)
+{
+	for (int i = 1; i <= 3; i++)
+	{
+		d->PathArcTo(c, s * i * 0.42f, -2.36f, -0.79f, 20);
+		d->PathStroke(col, 0, s * 0.15f);
+	}
+	d->AddCircleFilled(c, s * 0.13f, col);
+}
+
+static void DrawChevrons(ImDrawList* d, ImVec2 c, float s, ImU32 col)
+{
+	for (int i = 0; i < 3; i++)
+	{
+		float x = c.x + i * s * 0.32f;
+		d->AddLine(ImVec2(x, c.y - s * 0.4f), ImVec2(x + s * 0.28f, c.y), col, s * 0.13f);
+		d->AddLine(ImVec2(x + s * 0.28f, c.y), ImVec2(x, c.y + s * 0.4f), col, s * 0.13f);
+	}
+}
+
+static void DrawBackArrow(ImDrawList* d, ImVec2 c, float s, ImU32 col)
+{
+	d->AddLine(ImVec2(c.x - s * 0.45f, c.y), ImVec2(c.x + s * 0.45f, c.y), col, s * 0.16f);
+	d->AddLine(ImVec2(c.x - s * 0.45f, c.y), ImVec2(c.x - s * 0.08f, c.y - s * 0.37f), col, s * 0.16f);
+	d->AddLine(ImVec2(c.x - s * 0.45f, c.y), ImVec2(c.x - s * 0.08f, c.y + s * 0.37f), col, s * 0.16f);
+}
+
+// style: 0 amarillo, 1 granate, 2 amarillo apagado (solo lectura). icon: 0 nada, 1 wifi, 2 chevrones
+static bool MenuButton(const char* id, const char* label, ImVec2 pos, ImVec2 size, float u, int style, int icon)
+{
+	ImGui::SetCursorScreenPos(pos);
+	bool pressed = ImGui::InvisibleButton(id, size);
+	bool hovered = ImGui::IsItemHovered() && style != 2;
+	bool held = ImGui::IsItemActive() && style != 2;
+	if (hovered)
+		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+	ImDrawList* d = ImGui::GetWindowDrawList();
+	ImU32 fill = style == 1 ? IM_COL32(150, 44, 48, 255) : (style == 2 ? IM_COL32(222, 178, 40, 255) : kYellow);
+	ImU32 shadow = style == 1 ? IM_COL32(70, 16, 20, 255) : kYellowShadow;
+	ImU32 text = style == 1 ? kWhite : (style == 2 ? IM_COL32(130, 84, 40, 255) : kBrown);
+	if (hovered)
+		fill = style == 1 ? IM_COL32(180, 58, 62, 255) : kYellowHover;
+	float rad = 9.0f * u, lift = held ? 2.0f * u : 0.0f;
+	d->AddRectFilled(ImVec2(pos.x, pos.y + 5 * u), ImVec2(pos.x + size.x, pos.y + size.y + 5 * u), shadow, rad);
+	d->AddRectFilled(ImVec2(pos.x, pos.y + lift), ImVec2(pos.x + size.x, pos.y + size.y + lift), fill, rad);
+	float fs = 28.0f * u;
+	ImVec2 ts = SizedTextSize(label, fs);
+	float tx = pos.x + (size.x - ts.x) * 0.5f + (icon ? 18.0f * u : 0.0f);
+	float ty = pos.y + (size.y - ts.y) * 0.5f + lift;
+	if (icon == 1)
+		DrawWifiIcon(d, ImVec2(pos.x + 36.0f * u, pos.y + size.y * 0.62f + lift), 30.0f * u, text);
+	if (icon == 2)
+		DrawChevrons(d, ImVec2(pos.x + 28.0f * u, pos.y + size.y * 0.5f + lift), 34.0f * u, text);
+	d->AddText(ImGui::GetFont(), fs, ImVec2(tx, ty), text, label);
+	return pressed && style != 2;
+}
+
+static void MenuText(ImDrawList* d, const char* text, float size, ImVec2 pos, ImU32 color, bool centered, float wrap = 0.0f)
+{
+	ImVec2 ts = SizedTextSize(text, size);
+	if (centered)
+		pos.x -= ts.x * 0.5f;
+	d->AddText(ImGui::GetFont(), size, pos, color, text, nullptr, wrap);
+}
+
+static void DrawMenu(float u)
+{
+	const float bw = g_bw, bh = g_bh;
+	ImGui::SetNextWindowPos(ImVec2(0, 0));
+	ImGui::SetNextWindowSize(ImVec2(bw, bh));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+	ImGui::Begin("##menu", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
+	ImDrawList* d = ImGui::GetWindowDrawList();
+
+	// Fondo y barra superior
+	bool inLevel = IsPlayRoom();
+	d->AddRectFilled(ImVec2(0, 0), ImVec2(bw, bh), inLevel ? IM_COL32(219, 122, 0, 238) : kOrange);
+	float hdr = bh * 0.118f;
+	d->AddRectFilled(ImVec2(0, 0), ImVec2(bw, hdr), kNavy);
+	DrawWifiIcon(d, ImVec2(bw * 0.098f, hdr * 0.74f), 40.0f * u, kWhite);
+	MenuText(d, "Online LAN", 44.0f * u, ImVec2(bw * 0.135f, hdr * 0.5f - 24.0f * u), kWhite, false);
+
+	const float colL = bw * 0.30f, colR = bw * 0.70f, colW = bw * 0.38f;
+	const float top = hdr;
+	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9.0f * u);
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(14.0f * u, 10.0f * u));
+	ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(255, 244, 214, 255));
+	ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(255, 250, 230, 255));
+	ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(255, 255, 240, 255));
+	ImGui::PushStyleColor(ImGuiCol_Text, kBrown);
+	ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, IM_COL32(255, 190, 40, 160));
+
+	if (g_role == 0)
+	{
+		// Nombre y puerto
+		float rowW = bw * 0.46f, rowX = (bw - rowW) * 0.5f;
+		float nameW = rowW * 0.68f, portW = rowW * 0.28f;
+		MenuText(d, "Tu nombre", 22.0f * u, ImVec2(rowX, top + bh * 0.035f), kSoftWhite, false);
+		MenuText(d, "Puerto", 22.0f * u, ImVec2(rowX + rowW - portW, top + bh * 0.035f), kSoftWhite, false);
+		ImGui::SetCursorScreenPos(ImVec2(rowX, top + bh * 0.075f));
+		ImGui::SetNextItemWidth(nameW);
+		ImGui::InputText("##name", g_nameBuf, sizeof(g_nameBuf));
+		ImGui::SetCursorScreenPos(ImVec2(rowX + rowW - portW, top + bh * 0.075f));
+		ImGui::SetNextItemWidth(portW);
+		ImGui::InputText("##port", g_portBuf, sizeof(g_portBuf), ImGuiInputTextFlags_CharsDecimal);
+
+		// Columnas
+		float headY = top + bh * 0.235f;
+		MenuText(d, "Crear sala", 34.0f * u, ImVec2(colL, headY), kWhite, true);
+		MenuText(d, "Unirse a una sala", 34.0f * u, ImVec2(colR, headY), kWhite, true);
+		MenuText(d, "Tu seras el anfitrion", 21.0f * u, ImVec2(colL, headY + 50.0f * u), kSoftWhite, true);
+		MenuText(d, "IP del anfitrion (Radmin VPN, empieza por 26.)", 21.0f * u, ImVec2(colR, headY + 50.0f * u), kSoftWhite, true);
+		ImGui::SetCursorScreenPos(ImVec2(colR - colW * 0.5f, headY + 88.0f * u));
+		ImGui::SetNextItemWidth(colW);
+		ImGui::InputText("##ip", g_ipBuf, sizeof(g_ipBuf));
+
+		float btnY = headY + 170.0f * u;
+		ImVec2 btnSize(colW, 80.0f * u);
+		if (MenuButton("##host", "Crear sala", ImVec2(colL - colW * 0.5f, btnY), btnSize, u, 0, 1))
+			DoHost();
+		if (MenuButton("##join", "Unirse", ImVec2(colR - colW * 0.5f, btnY), btnSize, u, 0, 2))
+			DoJoin();
+		MenuText(d, "Si creas la sala, Windows puede pedir permiso en el firewall: acepta.", 20.0f * u,
+			ImVec2(bw * 0.5f, btnY + 118.0f * u), kSoftWhite, true);
+	}
+	else
+	{
+		// Columna izquierda: jugadores
+		float headY = top + bh * 0.05f;
+		MenuText(d, "Jugadores", 34.0f * u, ImVec2(colL, headY), kWhite, true);
+		float y = headY + 66.0f * u;
+		float left = colL - colW * 0.5f;
+		for (auto& item : g_players)
+		{
+			float r = 11.0f * u;
+			d->AddCircleFilled(ImVec2(left + r, y + 22.0f * u), r, kPlayerColors[item.first % 8]);
+			d->AddCircle(ImVec2(left + r, y + 22.0f * u), r, kWhite, 0, 2.0f * u);
+			std::string name = item.second + (item.first == g_myId ? "  (tu)" : "");
+			MenuText(d, name.c_str(), 28.0f * u, ImVec2(left + r * 2 + 14.0f * u, y + 6.0f * u), kWhite, false);
+			auto level = g_playerLevel.find(item.first);
+			if (level != g_playerLevel.end() && !level->second.id.empty())
+			{
+				std::string text = Clean(level->second.name.empty() ? level->second.id : level->second.name, 24);
+				MenuText(d, text.c_str(), 19.0f * u, ImVec2(left + r * 2 + 14.0f * u, y + 38.0f * u), kSoftWhite, false);
+				auto mine = g_playerLevel.find(g_myId);
+				bool sameLevel = mine != g_playerLevel.end() && mine->second.id == level->second.id;
+				if (item.first != g_myId && !sameLevel)
+				{
+					if (MenuButton((std::string("##go") + std::to_string(item.first)).c_str(), "Ir",
+						ImVec2(left + colW - 100.0f * u, y + 4.0f * u), ImVec2(100.0f * u, 48.0f * u), u, 0, 0))
+						GoToPlayer(item.first);
+				}
+			}
+			y += 74.0f * u;
+		}
+
+		// Columna derecha: ajustes
+		MenuText(d, g_role == 1 ? "Ajustes de la sala" : "Sala del anfitrion", 34.0f * u, ImVec2(colR, headY), kWhite, true);
+		float rx = colR - colW * 0.5f;
+		float ry = headY + 66.0f * u;
+		std::string collision = std::string("Colision entre jugadores: ") + (g_collision ? "Si" : "No");
+		if (MenuButton("##collision", collision.c_str(), ImVec2(rx, ry), ImVec2(colW, 70.0f * u), u, g_role == 1 ? 0 : 2, 0))
+		{
+			g_collision = !g_collision;
+			SendConfig();
+			AddChat(std::string("[Sistema] Colision entre jugadores: ") + (g_collision ? "activada" : "desactivada"));
+		}
+		std::string anyPick = std::string("Cualquiera elige nivel: ") + (g_anyPick ? "Si" : "No");
+		if (MenuButton("##anypick", anyPick.c_str(), ImVec2(rx, ry + 92.0f * u), ImVec2(colW, 70.0f * u), u, g_role == 1 ? 0 : 2, 0))
+		{
+			g_anyPick = !g_anyPick;
+			SendConfig();
+			AddChat(std::string("[Sistema] Cualquiera elige nivel: ") + (g_anyPick ? "si" : "no"));
+		}
+		float infoY = ry + 190.0f * u;
+		if (g_role == 1 && !g_localIps.empty())
+		{
+			std::string ips = "Tus IPs: " + g_localIps;
+			MenuText(d, ips.c_str(), 21.0f * u, ImVec2(rx, infoY), kSoftWhite, false, colW);
+			infoY += 62.0f * u;
+		}
+		const char* hint = g_role == 1 ? "Elige un nivel en Niveles Mundiales y los demas entraran solos. T o F6 abren el chat."
+			: "Cuando el anfitrion elija un nivel se abrira solo. T o F6 abren el chat.";
+		MenuText(d, hint, 21.0f * u, ImVec2(rx, infoY), kSoftWhite, false, colW);
+		if (MenuButton("##disconnect", "Desconectar", ImVec2(rx, bh * 0.78f), ImVec2(colW * 0.6f, 64.0f * u), u, 1, 0))
+		{
+			Disconnect();
+			g_ghosts.clear();
+			g_elements.clear();
+			g_status = "Desconectado";
+		}
+	}
+
+	ImGui::PopStyleColor(5);
+	ImGui::PopStyleVar(2);
+
+	// Estado abajo y boton de volver
+	if (!g_status.empty())
+		MenuText(d, g_status.c_str(), 22.0f * u, ImVec2(bw * 0.5f, bh * 0.925f), kWhite, true);
+	float back = 78.0f * u;
+	ImVec2 backPos(bw * 0.03f, bh - bh * 0.03f - back);
+	ImGui::SetCursorScreenPos(backPos);
+	bool backPressed = ImGui::InvisibleButton("##back", ImVec2(back, back));
+	bool backHover = ImGui::IsItemHovered();
+	if (backHover)
+		ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+	d->AddRectFilled(backPos, ImVec2(backPos.x + back, backPos.y + back), backHover ? IM_COL32(135, 40, 44, 255) : kMaroon, 10.0f * u);
+	d->AddRect(backPos, ImVec2(backPos.x + back, backPos.y + back), kWhite, 10.0f * u, 0, 3.0f * u);
+	DrawBackArrow(d, ImVec2(backPos.x + back * 0.5f, backPos.y + back * 0.5f), back * 0.5f, kWhite);
+	if (backPressed)
+		g_menuOpen = false;
+
+	ImGui::End();
+	ImGui::PopStyleVar(3);
+}
+
 static void DrawUI()
 {
 	ImGuiIO& io = ImGui::GetIO();
@@ -1175,7 +1407,8 @@ static void DrawUI()
 	io.FontGlobalScale = scale;
 	io.MouseDrawCursor = g_menuOpen || g_chatOpen; // el cursor del juego queda tapado por nuestra ventana
 
-	// Caja de informacion arriba a la izquierda
+	// Caja de informacion arriba a la izquierda (se oculta con el menu abierto)
+	if (!g_menuOpen)
 	{
 		std::string info = "SMMWE Online - F7: menu\nSala: " + g_room + "\n" + g_status;
 		float fs = 17.0f * scale;
@@ -1185,7 +1418,7 @@ static void DrawUI()
 	}
 
 	// Boton "Online LAN" encima de "Juego Local"
-	if (g_room == "rm_course_world" && !g_menuOpen)
+	if (g_room == "rm_course_world" && g_onlineReady && !g_menuOpen)
 	{
 		ImVec2 a(bw * 0.1378f, bh * 0.686f), b(bw * 0.4725f, bh * 0.853f);
 		bool hover = io.MousePos.x >= a.x && io.MousePos.x <= b.x && io.MousePos.y >= a.y && io.MousePos.y <= b.y;
@@ -1264,124 +1497,9 @@ static void DrawUI()
 		ImGui::PopStyleVar();
 	}
 
-	// Menu online
+	// Menu online (pantalla completa)
 	if (g_menuOpen)
-	{
-		ImGui::SetNextWindowPos(ImVec2(bw * 0.5f, bh * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-		ImGui::SetNextWindowSize(ImVec2(bw * 0.62f, 0.0f), ImGuiCond_Always);
-		ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-			ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings;
-		if (ImGui::Begin("##menu", nullptr, flags))
-		{
-			const ImVec4 teal = Rgb(48, 191, 160), purple = Rgb(139, 74, 232), pink = Rgb(208, 48, 112),
-				slate = Rgb(70, 90, 140), amber = Rgb(255, 200, 70), soft = Rgb(150, 190, 235);
-			const float full = ImGui::GetContentRegionAvail().x;
-			const float spacing = ImGui::GetStyle().ItemSpacing.x;
-			const ImVec2 half((full - spacing) * 0.5f, 62.0f * scale);
-
-			ImVec2 origin = ImGui::GetCursorPos();
-			ImGui::SetWindowFontScale(1.5f);
-			CenteredText("ONLINE LAN", Rgb(255, 255, 255));
-			ImGui::SetWindowFontScale(1.0f);
-			ImVec2 below = ImGui::GetCursorPos();
-			ImGui::SetCursorPos(ImVec2(origin.x + full - 50.0f * scale, origin.y - 8.0f * scale));
-			if (BigButton("X", pink, ImVec2(50.0f * scale, 50.0f * scale)))
-				g_menuOpen = false;
-			ImGui::SetCursorPos(below);
-			CenteredText("Juega con tus amigos por Radmin VPN", soft);
-			ImGui::Separator();
-
-			if (g_role == 0)
-			{
-				ImGui::TextColored(soft, "Tu nombre");
-				ImGui::SetNextItemWidth(-1);
-				ImGui::InputText("##name", g_nameBuf, sizeof(g_nameBuf));
-				ImGui::TextColored(soft, "IP del anfitrion (empieza por 26.)");
-				ImGui::SetNextItemWidth(-1);
-				ImGui::InputText("##ip", g_ipBuf, sizeof(g_ipBuf));
-				ImGui::TextColored(soft, "Puerto");
-				ImGui::SetNextItemWidth(160.0f * scale);
-				ImGui::InputText("##port", g_portBuf, sizeof(g_portBuf), ImGuiInputTextFlags_CharsDecimal);
-				ImGui::Spacing();
-				if (BigButton("Crear sala", teal, half))
-					DoHost();
-				ImGui::SameLine();
-				if (BigButton("Unirse", purple, half))
-					DoJoin();
-				ImGui::TextColored(soft, "Si creas la sala, Windows puede pedir permiso en el firewall: acepta.");
-			}
-			else
-			{
-				ImGui::TextColored(amber, "%s", g_role == 1 ? "Eres el anfitrion" : "Conectado a la sala");
-				if (g_role == 1 && !g_localIps.empty())
-					ImGui::TextColored(soft, "Tus IPs: %s", g_localIps.c_str());
-				ImGui::Spacing();
-				for (auto& item : g_players)
-				{
-					ImVec2 p = ImGui::GetCursorScreenPos();
-					float r = 9.0f * scale;
-					ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r, p.y + ImGui::GetTextLineHeight() * 0.5f), r, kPlayerColors[item.first % 8]);
-					ImGui::SetCursorPosX(ImGui::GetCursorPosX() + r * 2 + 12.0f * scale);
-					ImGui::Text("%s%s", item.second.c_str(), item.first == g_myId ? "  (tu)" : "");
-					auto level = g_playerLevel.find(item.first);
-					if (level != g_playerLevel.end() && !level->second.id.empty())
-					{
-						ImGui::SameLine();
-						ImGui::TextColored(soft, "- %s", level->second.name.empty() ? level->second.id.c_str() : level->second.name.c_str());
-						auto mine = g_playerLevel.find(g_myId);
-						bool sameLevel = mine != g_playerLevel.end() && mine->second.id == level->second.id;
-						if (item.first != g_myId && !sameLevel)
-						{
-							ImGui::SameLine(full - 70.0f * scale);
-							ImGui::PushID(item.first);
-							if (BigButton("Ir", teal, ImVec2(70.0f * scale, 40.0f * scale)))
-								GoToPlayer(item.first);
-							ImGui::PopID();
-						}
-					}
-				}
-				ImGui::Separator();
-				if (g_role == 1)
-				{
-					if (ImGui::Checkbox("Colision entre jugadores", &g_collision))
-					{
-						SendConfig();
-						AddChat(std::string("[Sistema] Colision entre jugadores: ") + (g_collision ? "activada" : "desactivada"));
-					}
-				}
-				else
-					ImGui::TextColored(soft, "Colision entre jugadores: %s", g_collision ? "activada" : "desactivada");
-				if (g_role == 1)
-				{
-					if (ImGui::Checkbox("Cualquiera puede elegir el nivel", &g_anyPick))
-					{
-						SendConfig();
-						AddChat(std::string("[Sistema] Cualquiera elige nivel: ") + (g_anyPick ? "si" : "no"));
-					}
-				}
-				else
-					ImGui::TextColored(soft, "Cualquiera elige nivel: %s", g_anyPick ? "si" : "no");
-				ImGui::TextColored(soft, "%s", g_role == 1 ? "Elige un nivel en Niveles Mundiales y los demas entraran solos. T o F6 abren el chat."
-					: "Cuando el anfitrion elija un nivel se abrira solo. T o F6 abren el chat.");
-				ImGui::Spacing();
-				if (BigButton("Desconectar", pink, half))
-				{
-					Disconnect();
-					g_ghosts.clear();
-					g_elements.clear();
-					g_status = "Desconectado";
-				}
-				ImGui::SameLine();
-				if (BigButton("Cerrar", slate, half))
-					g_menuOpen = false;
-			}
-			ImGui::Separator();
-			ImGui::PushStyleColor(ImGuiCol_Text, amber);
-			ImGui::TextWrapped("%s", g_status.c_str());
-			ImGui::PopStyleColor();
-		}
-		ImGui::End();
-	}
+		DrawMenu(scale);
 }
 
 static void Draw(IDXGISwapChain* swap)
@@ -1712,6 +1830,40 @@ static void UpdatePlatforms()
 	}
 }
 
+// El boton "Online LAN" espera a que los botones grandes del juego terminen de aparecer
+static void UpdateOnlineButton()
+{
+	static std::string lastSignature;
+	static int stableFrames = 0;
+	static bool logged = false;
+	if (g_room != "rm_course_world")
+	{
+		g_onlineReady = false;
+		stableFrames = 0;
+		logged = false;
+		return;
+	}
+	ULONGLONG elapsed = GetTickCount64() - g_roomEnteredAt;
+	RValue object = Call("asset_get_index", { RValue("obj_nm_button_big") });
+	int count = object.ToInt32() >= 0 ? Call("instance_number", { object }).ToInt32() : 0;
+	std::string signature = std::to_string(count);
+	for (int i = 0; i < count && i < 8; i++)
+	{
+		RValue inst = Call("instance_find", { object, RValue(i) });
+		for (const char* name : { "x", "y", "image_xscale", "image_yscale", "image_alpha" })
+			signature += "|" + Num(Call("variable_instance_get", { inst, RValue(name) }).ToDouble());
+	}
+	stableFrames = (signature == lastSignature) ? stableFrames + 1 : 0;
+	lastSignature = signature;
+	// Si los botones dejan de moverse, o si pasa mucho tiempo, se muestra
+	g_onlineReady = elapsed > 1000 && (count == 0 || stableFrames >= 10 || elapsed > 4000);
+	if (g_onlineReady && !logged)
+	{
+		logged = true;
+		Log("Boton Online LAN visible: " + std::to_string(count) + " botones grandes, " + std::to_string(elapsed) + " ms");
+	}
+}
+
 static void UpdateCamera()
 {
 	g_cam.ok = false;
@@ -1752,6 +1904,8 @@ static void OnFrame(IDXGISwapChain* swap)
 			{
 				lastRoom = room;
 				g_room = room;
+				g_roomEnteredAt = GetTickCount64();
+				g_onlineReady = false;
 				Log("Sala: " + room);
 				if (g_role != 0)
 				{
@@ -1811,6 +1965,7 @@ static void OnFrame(IDXGISwapChain* swap)
 		}
 
 		UpdatePlatforms();
+		UpdateOnlineButton();
 		if (g_role != 0)
 		{
 			if (frame % 3 == 0)
