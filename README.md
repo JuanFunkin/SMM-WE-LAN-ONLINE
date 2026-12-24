@@ -1,23 +1,22 @@
-
 # SMMWE Online
 
-Mod para Super Mario Maker World Engine (PC, 64 bits) que añadirá **online local (LAN)**, pensado para jugar con Radmin VPN.
+A mod for Super Mario Maker World Engine (PC, 64-bit) that adds **local online (LAN)** functionality, designed for use with Radmin VPN.
 
-> Estado: en desarrollo (fase 2, prueba). Menú de sala, chat, nivel compartido y jugadores "fantasma" por LAN. Puede fallar.
+> Status: In development (phase 2, testing). Includes a lobby menu, chat, shared levels, and "ghost" players over LAN. May be unstable.
 
-## Lo que se quiere añadir
-- Menú de online local en el botón amarillo de multijugador de Niveles Mundiales, con IP y nombre de usuario.
-- Sala en la que el anfitrión elige un nivel y todos entran automáticamente.
-- Chat con la tecla T.
-- Ver a los demás jugadores dentro del nivel.
-- Compatibilidad con el Desafío Mario.
+## Planned Features
+- A local online menu, accessible via the yellow "World Levels" (Niveles Mundiales) multiplayer button, featuring IP address and username input.
+- A lobby system where the host selects a level, and all other players join automatically.
+- In-game chat (accessible via the 'T' key).
+- Ability to see other players within a level.
+- Compatibility with "Mario Challenge" (Desafío Mario).
 
-## Cómo funciona
-"SMMWE Online.exe" crea una copia del juego (SMM_WE_online.exe), le añade Aurie y la abre. Las DLL del mod se cargan en esa copia. El SMM_WE.exe original no se modifica.
+## How It Works
+"SMMWE Online.exe" creates a copy of the game (SMM_WE_online.exe), injects Aurie, and launches it. The mod's DLL files are then loaded into this instance. The original SMM_WE.exe file remains unmodified.
 
-## Instalar y probar
-1. Descomprime en una copia limpia del juego, junto a SMM_WE.exe.
-2. Abre "SMMWE Online.exe".
-3. Arriba a la izquierda debe verse "SMMWE Online cargado". Pulsa F9 en Niveles Mundiales, dentro de un nivel y en el Desafío Mario.
+## Installation and Testing
+1. Extract the files into a clean installation of the game, alongside SMM_WE.exe.
+2. Run "SMMWE Online.exe".
+3. You should see "SMMWE Online loaded" in the top-left corner. Press F9 while in the "World Levels" menu, during gameplay, or while in "Mario Challenge."
 
-Usa Aurie y YYToolkit (AurieFramework). Mod no oficial, no afiliado a los creadores del juego ni a Nintendo.
+Uses Aurie and YYToolkit (AurieFramework). This is an unofficial mod; it is not affiliated with the game's creators or Nintendo.
