@@ -18,6 +18,7 @@
 #include <vector>
 #include <map>
 #include <deque>
+#include <set>
 #include <mutex>
 #include <thread>
 #include <atomic>
@@ -32,6 +33,7 @@ using namespace YYTK;
 static YYTKInterface* g_yytk = nullptr;
 
 static std::string g_room = "?";
+static bool IsPlayRoom();
 static std::string g_status = "F7 abre el menu online";
 static float g_bw = 1152.0f, g_bh = 648.0f; // tamano del buffer de pantalla del juego
 
@@ -112,6 +114,9 @@ enum MsgType : uint8_t
 	MSG_STATUS = 10,  // nivel en el que esta cada jugador
 	MSG_REQUEST = 11, // pedir el nivel de otro jugador (boton Ir)
 	MSG_LEVELDATA = 12, // respuesta con el nivel pedido
+	MSG_RACE = 13,    // modo carrera: "go" (empezar cuenta atras) y "banner" (ganador)
+	MSG_READY = 14,   // cliente -> anfitrion: nivel cargado, listo para la carrera
+	MSG_FINISH = 15,  // cliente -> anfitrion: llegue a la meta (tiempo en ms)
 	MSG_INFO = 100,   // texto de estado (local)
 	MSG_FAIL = 101    // fallo de conexion (local)
 };
@@ -145,6 +150,16 @@ static std::map<int, std::string> g_players;
 static std::string g_lastLevel;
 static bool g_collision = false; // colision entre jugadores (la decide el anfitrion)
 static bool g_anyPick = false;   // si es true, cualquiera puede elegir el nivel de todos
+static bool g_raceMode = false;  // modo carrera (lo decide el anfitrion)
+enum RacePhase { RACE_NONE = 0, RACE_WAITING = 1, RACE_COUNTDOWN = 2, RACE_RUNNING = 3, RACE_DONE = 4 };
+static int g_racePhase = RACE_NONE;
+static bool g_raceLoading = false, g_raceFinished = false, g_spawnSet = false;
+static ULONGLONG g_raceWaitStart = 0, g_raceGoAt = 0, g_raceStartedAt = 0, g_raceGoFlashUntil = 0, g_raceBannerUntil = 0;
+static int g_raceBaseline = 0, g_raceFinalMs = 0;
+static double g_spawnX = 0, g_spawnY = 0;
+static std::set<int> g_raceReady;     // anfitrion: quien ya cargo el nivel
+static std::vector<int> g_raceOrder;  // anfitrion: orden de llegada
+static std::string g_raceBanner;
 struct PlayerLevel { std::string id, name; };
 static std::map<int, PlayerLevel> g_playerLevel; // nivel actual de cada jugador
 static ULONGLONG g_suppressUntil = 0;            // evita reenviar un nivel que acabamos de recibir
@@ -384,6 +399,11 @@ static void Disconnect()
 	g_lastLevel.clear();
 	g_collision = false;
 	g_anyPick = false;
+	g_raceMode = false;
+	g_racePhase = RACE_NONE;
+	g_raceLoading = false;
+	g_raceReady.clear();
+	g_raceOrder.clear();
 	g_playerLevel.clear();
 }
 
@@ -629,10 +649,13 @@ static char g_nameBuf[32] = "Jugador";
 static char g_ipBuf[64] = "26.";
 static char g_portBuf[8] = "25640";
 static char g_chatBuf[200] = "";
+static float g_cursorPixel = 3.0f; // pixeles de pantalla por cada pixel del dibujo del cursor
 static std::string g_platformObject = "obj_solidtop"; // objeto del juego usado como suelo sobre otros jugadores
 static std::string g_localIps;
+static bool g_pixelOk = false, g_pixelBroken = false; // el boton del juego se ve sin tapar (por pixeles)
 static bool g_onlineReady = false;      // el boton "Online LAN" solo se muestra cuando los botones del juego ya estan a la vista
 static ULONGLONG g_roomEnteredAt = 0;   // cuando entramos a la sala actual
+static bool OnlineShown() { return g_onlineReady && (g_pixelBroken || g_pixelOk); }
 
 static void AddChat(const std::string& text)
 {
@@ -653,13 +676,20 @@ static void LoadConfig()
 		std::string platform;
 		if (std::getline(file, platform) && !platform.empty())
 			g_platformObject = Clean(platform, 60);
+		std::string cursorSize;
+		if (std::getline(file, cursorSize))
+		{
+			float value = (float)atof(cursorSize.c_str());
+			if (value >= 1.0f && value <= 8.0f)
+				g_cursorPixel = value;
+		}
 	}
 }
 
 static void SaveConfig()
 {
 	std::ofstream file("smmwe_online.cfg", std::ios::trunc);
-	file << g_nameBuf << "\n" << g_ipBuf << "\n" << g_portBuf << "\n" << g_platformObject << "\n";
+	file << g_nameBuf << "\n" << g_ipBuf << "\n" << g_portBuf << "\n" << g_platformObject << "\n" << g_cursorPixel << "\n";
 }
 
 static void BroadcastPlayers()
@@ -672,7 +702,7 @@ static void BroadcastPlayers()
 
 static void SendConfig(int to = -1)
 {
-	std::string data = std::string("collision\t") + (g_collision ? "1" : "0") + "\nanypick\t" + (g_anyPick ? "1" : "0") + "\n";
+	std::string data = std::string("collision\t") + (g_collision ? "1" : "0") + "\nanypick\t" + (g_anyPick ? "1" : "0") + "\nrace\t" + (g_raceMode ? "1" : "0") + "\n";
 	if (to < 0)
 		Broadcast(MSG_CONFIG, data);
 	else
@@ -709,6 +739,88 @@ static void GoToPlayer(int target)
 		HostHandleRequest(0, target);
 	else if (g_role == 2)
 		SendTo(0, MSG_REQUEST, std::to_string(target));
+}
+
+// ======================= MODO CARRERA =======================
+// Todos cargan el nivel, esperan a que el anfitrion confirme que estan listos, cuenta atras de 3 s y gana quien llegue primero a la meta.
+static bool RaceBlocked()
+{
+	return g_raceMode && g_role != 0 && g_room == "rm_guardabot_play" &&
+		(g_raceLoading || g_racePhase == RACE_WAITING || g_racePhase == RACE_COUNTDOWN);
+}
+
+static void RaceReset()
+{
+	g_racePhase = RACE_NONE;
+	g_raceLoading = false;
+	g_raceFinished = false;
+	g_spawnSet = false;
+	g_raceReady.clear();
+	g_raceOrder.clear();
+}
+
+static void RaceStartCountdown(int ms)
+{
+	g_racePhase = RACE_COUNTDOWN;
+	g_raceGoAt = GetTickCount64() + ms;
+}
+
+static std::string PlayerName(int id)
+{
+	auto found = g_players.find(id);
+	return found != g_players.end() ? found->second : "?";
+}
+
+static void HostCheckRaceStart()
+{
+	if (g_role != 1 || g_racePhase != RACE_WAITING)
+		return;
+	bool all = true;
+	for (auto& item : g_players)
+		if (!g_raceReady.count(item.first))
+			all = false;
+	if (all || GetTickCount64() - g_raceWaitStart > 15000)
+	{
+		Broadcast(MSG_RACE, "go\t3000");
+		RaceStartCountdown(3000);
+	}
+}
+
+static void RaceBegin()
+{
+	g_raceLoading = false;
+	g_racePhase = RACE_WAITING;
+	g_raceWaitStart = GetTickCount64();
+	g_spawnSet = false;
+	g_raceFinished = false;
+	if (g_role == 1)
+	{
+		g_raceReady.insert(0);
+		HostCheckRaceStart();
+	}
+	else
+		SendTo(0, MSG_READY, "");
+	AddChat("[Carrera] Esperando a los demas jugadores...");
+}
+
+static void HostHandleFinish(int id, int ms)
+{
+	for (int placed : g_raceOrder)
+		if (placed == id)
+			return;
+	g_raceOrder.push_back(id);
+	int position = (int)g_raceOrder.size();
+	char seconds[32];
+	snprintf(seconds, sizeof(seconds), "%.2f", ms / 1000.0);
+	std::string line = "[Carrera] " + std::to_string(position) + ". " + PlayerName(id) + " (" + seconds + " s)";
+	AddChat(line);
+	Broadcast(MSG_CHAT, line);
+	if (position == 1)
+	{
+		g_raceBanner = PlayerName(id) + " gana la carrera!";
+		g_raceBannerUntil = GetTickCount64() + 6000;
+		Broadcast(MSG_RACE, "banner\t" + g_raceBanner);
+	}
 }
 
 static void SendChat(const std::string& message)
@@ -837,7 +949,7 @@ static void ProcessNet()
 		case MSG_CONFIG:
 			if (g_role == 2)
 			{
-				bool oldCollision = g_collision, oldAnyPick = g_anyPick;
+				bool oldCollision = g_collision, oldAnyPick = g_anyPick, oldRace = g_raceMode;
 				for (auto& line : Split(m.data, '\n'))
 				{
 					auto parts = Split(line, '\t');
@@ -845,11 +957,14 @@ static void ProcessNet()
 						continue;
 					if (parts[0] == "collision") g_collision = parts[1] == "1";
 					if (parts[0] == "anypick") g_anyPick = parts[1] == "1";
+					if (parts[0] == "race") g_raceMode = parts[1] == "1";
 				}
 				if (oldCollision != g_collision)
 					AddChat(std::string("[Sistema] Colision entre jugadores: ") + (g_collision ? "activada" : "desactivada"));
 				if (oldAnyPick != g_anyPick)
 					AddChat(std::string("[Sistema] Cualquiera elige nivel: ") + (g_anyPick ? "si" : "no"));
+				if (oldRace != g_raceMode)
+					AddChat(std::string("[Sistema] Modo carrera: ") + (g_raceMode ? "activado" : "desactivado"));
 			}
 			break;
 		case MSG_LEVEL:
@@ -870,6 +985,36 @@ static void ProcessNet()
 				Broadcast(MSG_CHAT, "[Sistema] " + who + " eligio un nivel");
 				g_status = ApplyReceivedLevel(m.data);
 			}
+			break;
+		case MSG_RACE:
+		{
+			auto parts = Split(m.data, '\t');
+			if (parts.empty())
+				break;
+			if (parts[0] == "go" && g_role == 2 && g_racePhase == RACE_WAITING)
+				RaceStartCountdown(parts.size() > 1 ? atoi(parts[1].c_str()) : 3000);
+			else if (parts[0] == "banner" && parts.size() > 1)
+			{
+				g_raceBanner = parts[1];
+				g_raceBannerUntil = GetTickCount64() + 6000;
+			}
+			break;
+		}
+		case MSG_READY:
+			if (g_role == 1 && g_raceMode)
+			{
+				if (g_racePhase == RACE_WAITING || g_racePhase == RACE_NONE)
+				{
+					g_raceReady.insert(m.from);
+					HostCheckRaceStart();
+				}
+				else
+					SendTo(m.from, MSG_RACE, "go\t3000"); // llego tarde: empieza ya
+			}
+			break;
+		case MSG_FINISH:
+			if (g_role == 1 && g_raceMode)
+				HostHandleFinish(m.from, atoi(m.data.c_str()));
 			break;
 		case MSG_STATUS:
 		{
@@ -986,7 +1131,7 @@ static ULONGLONG g_skipCharUntil = 0;
 // Zona del boton "Juego Local" en la pantalla de Niveles Mundiales (fracciones de la ventana)
 static bool InOnlineButton(float fx, float fy)
 {
-	return g_room == "rm_course_world" && g_onlineReady && fx >= 0.1378f && fx <= 0.4725f && fy >= 0.686f && fy <= 0.853f;
+	return g_room == "rm_course_world" && OnlineShown() && fx >= 0.1378f && fx <= 0.4725f && fy >= 0.686f && fy <= 0.853f;
 }
 
 static ImGuiKey MapKey(WPARAM w)
@@ -1086,6 +1231,9 @@ static LRESULT CALLBACK HookWndProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
 					g_skipCharUntil = GetTickCount64() + 150;
 					return 0;
 				}
+				// Durante la espera y la cuenta atras de la carrera no se puede mover a Mario
+				if (RaceBlocked() && w != VK_ESCAPE && !(w >= VK_F1 && w <= VK_F12) && w != 'T')
+					return 0;
 				break;
 			}
 			if (w == VK_ESCAPE)
@@ -1243,6 +1391,18 @@ static void MenuText(ImDrawList* d, const char* text, float size, ImVec2 pos, Im
 	d->AddText(ImGui::GetFont(), size, pos, color, text, nullptr, wrap);
 }
 
+static void BigText(ImDrawList* d, const char* text, float size, ImVec2 center, ImU32 color, float u)
+{
+	ImVec2 ts = SizedTextSize(text, size);
+	ImVec2 pos(center.x - ts.x * 0.5f, center.y - ts.y * 0.5f);
+	float o = 4.0f * u;
+	for (int dx = -1; dx <= 1; dx++)
+		for (int dy = -1; dy <= 1; dy++)
+			if (dx || dy)
+				d->AddText(ImGui::GetFont(), size, ImVec2(pos.x + dx * o, pos.y + dy * o), IM_COL32(0, 0, 0, 255), text);
+	d->AddText(ImGui::GetFont(), size, pos, color, text);
+}
+
 static void DrawMenu(float u)
 {
 	const float bw = g_bw, bh = g_bh;
@@ -1341,20 +1501,27 @@ static void DrawMenu(float u)
 		float rx = colR - colW * 0.5f;
 		float ry = headY + 66.0f * u;
 		std::string collision = std::string("Colision entre jugadores: ") + (g_collision ? "Si" : "No");
-		if (MenuButton("##collision", collision.c_str(), ImVec2(rx, ry), ImVec2(colW, 70.0f * u), u, g_role == 1 ? 0 : 2, 0))
+		if (MenuButton("##collision", collision.c_str(), ImVec2(rx, ry), ImVec2(colW, 62.0f * u), u, g_role == 1 ? 0 : 2, 0))
 		{
 			g_collision = !g_collision;
 			SendConfig();
 			AddChat(std::string("[Sistema] Colision entre jugadores: ") + (g_collision ? "activada" : "desactivada"));
 		}
 		std::string anyPick = std::string("Cualquiera elige nivel: ") + (g_anyPick ? "Si" : "No");
-		if (MenuButton("##anypick", anyPick.c_str(), ImVec2(rx, ry + 92.0f * u), ImVec2(colW, 70.0f * u), u, g_role == 1 ? 0 : 2, 0))
+		if (MenuButton("##anypick", anyPick.c_str(), ImVec2(rx, ry + 78.0f * u), ImVec2(colW, 62.0f * u), u, g_role == 1 ? 0 : 2, 0))
 		{
 			g_anyPick = !g_anyPick;
 			SendConfig();
 			AddChat(std::string("[Sistema] Cualquiera elige nivel: ") + (g_anyPick ? "si" : "no"));
 		}
-		float infoY = ry + 190.0f * u;
+		std::string race = std::string("Modo carrera: ") + (g_raceMode ? "Si" : "No");
+		if (MenuButton("##race", race.c_str(), ImVec2(rx, ry + 156.0f * u), ImVec2(colW, 62.0f * u), u, g_role == 1 ? 0 : 2, 0))
+		{
+			g_raceMode = !g_raceMode;
+			SendConfig();
+			AddChat(std::string("[Sistema] Modo carrera: ") + (g_raceMode ? "activado" : "desactivado"));
+		}
+		float infoY = ry + 236.0f * u;
 		if (g_role == 1 && !g_localIps.empty())
 		{
 			std::string ips = "Tus IPs: " + g_localIps;
@@ -1364,7 +1531,7 @@ static void DrawMenu(float u)
 		const char* hint = g_role == 1 ? "Elige un nivel en Niveles Mundiales y los demas entraran solos. T o F6 abren el chat."
 			: "Cuando el anfitrion elija un nivel se abrira solo. T o F6 abren el chat.";
 		MenuText(d, hint, 21.0f * u, ImVec2(rx, infoY), kSoftWhite, false, colW);
-		if (MenuButton("##disconnect", "Desconectar", ImVec2(rx, bh * 0.78f), ImVec2(colW * 0.6f, 64.0f * u), u, 1, 0))
+		if (MenuButton("##disconnect", "Desconectar", ImVec2(rx, bh * 0.8f), ImVec2(colW * 0.6f, 62.0f * u), u, 1, 0))
 		{
 			Disconnect();
 			g_ghosts.clear();
@@ -1433,7 +1600,7 @@ static ImU32 CursorColor(char c)
 
 static void DrawGameCursor(ImDrawList* d, ImVec2 mouse, float scale)
 {
-	float px = (float)(int)(2.0f * scale + 0.5f);
+	float px = (float)(int)(g_cursorPixel * scale + 0.5f);
 	if (px < 2.0f)
 		px = 2.0f;
 	float x0 = (float)(int)(mouse.x - kCursorHotX * px), y0 = (float)(int)(mouse.y - kCursorHotY * px);
@@ -1476,7 +1643,7 @@ static void DrawUI()
 	}
 
 	// Boton "Online LAN" encima de "Juego Local": icono arriba y texto abajo, como los del juego
-	if (g_room == "rm_course_world" && g_onlineReady && !g_menuOpen)
+	if (g_room == "rm_course_world" && OnlineShown() && !g_menuOpen)
 	{
 		ImVec2 a(bw * 0.1378f, bh * 0.686f), b(bw * 0.4725f, bh * 0.853f);
 		bool hover = io.MousePos.x >= a.x && io.MousePos.x <= b.x && io.MousePos.y >= a.y && io.MousePos.y <= b.y;
@@ -1541,6 +1708,34 @@ static void DrawUI()
 		}
 	}
 
+	// Modo carrera: espera, cuenta atras, cronometro y ganador
+	if (g_role != 0)
+	{
+		ULONGLONG now = GetTickCount64();
+		if (g_raceMode && g_room == "rm_guardabot_play")
+		{
+			ImVec2 mid(bw * 0.5f, bh * 0.38f);
+			if (g_raceLoading || g_racePhase == RACE_WAITING)
+				BigText(fg, "Esperando a los demas jugadores...", 34.0f * scale, mid, IM_COL32(255, 255, 255, 255), scale);
+			else if (g_racePhase == RACE_COUNTDOWN && g_raceGoAt > now)
+			{
+				std::string number = std::to_string((int)((g_raceGoAt - now + 999) / 1000));
+				BigText(fg, number.c_str(), 190.0f * scale, mid, IM_COL32(255, 220, 40, 255), scale);
+			}
+			if (now < g_raceGoFlashUntil)
+				BigText(fg, "YA!", 170.0f * scale, mid, IM_COL32(90, 235, 120, 255), scale);
+			char timer[64] = "";
+			if (g_racePhase == RACE_RUNNING)
+				snprintf(timer, sizeof(timer), "Carrera: %.1f s", (double)(now - g_raceStartedAt) / 1000.0);
+			else if (g_racePhase == RACE_DONE)
+				snprintf(timer, sizeof(timer), "Llegaste en %.2f s", g_raceFinalMs / 1000.0);
+			if (timer[0])
+				BigText(fg, timer, 26.0f * scale, ImVec2(bw * 0.5f, bh * 0.07f), IM_COL32(255, 255, 255, 255), scale * 0.6f);
+		}
+		if (now < g_raceBannerUntil && !g_raceBanner.empty())
+			BigText(fg, g_raceBanner.c_str(), 54.0f * scale, ImVec2(bw * 0.5f, bh * 0.2f), IM_COL32(255, 220, 40, 255), scale);
+	}
+
 	// Caja de escribir el chat (T o F6)
 	if (g_chatOpen)
 	{
@@ -1573,6 +1768,67 @@ static void DrawUI()
 	// Cursor propio, siempre encima de todo
 	if (wantCursor)
 		DrawGameCursor(ImGui::GetForegroundDrawList(), io.MousePos, scale);
+}
+
+// Mira tres pixeles dentro del boton "Juego Local" del juego. Si tiene su color marron de siempre,
+// esta a la vista; si lo tapa un menu o esta oscurecido, el color cambia y ocultamos nuestro boton.
+static void SampleButtonPixels(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* buffer, const D3D11_TEXTURE2D_DESC& desc)
+{
+	static ID3D11Texture2D* staging = nullptr;
+	static DXGI_FORMAT stagingFormat = DXGI_FORMAT_UNKNOWN;
+	bool bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+	bool rgba = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+	if ((!bgra && !rgba) || desc.SampleDesc.Count != 1)
+	{
+		g_pixelBroken = true; // no se puede mirar: se usa solo la espera de tiempo
+		return;
+	}
+	if (!staging || stagingFormat != desc.Format)
+	{
+		if (staging)
+		{
+			staging->Release();
+			staging = nullptr;
+		}
+		D3D11_TEXTURE2D_DESC sd{};
+		sd.Width = 3;
+		sd.Height = 1;
+		sd.MipLevels = 1;
+		sd.ArraySize = 1;
+		sd.Format = desc.Format;
+		sd.SampleDesc.Count = 1;
+		sd.Usage = D3D11_USAGE_STAGING;
+		sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		if (FAILED(device->CreateTexture2D(&sd, nullptr, &staging)))
+		{
+			g_pixelBroken = true;
+			return;
+		}
+		stagingFormat = desc.Format;
+	}
+	const float u = (float)desc.Height / 648.0f, margin = 14.0f * u;
+	const float ax = desc.Width * 0.1378f, ay = desc.Height * 0.686f, bx = desc.Width * 0.4725f, by = desc.Height * 0.853f;
+	const float points[3][2] = { { ax + margin, ay + margin }, { bx - margin, ay + margin }, { ax + margin, by - margin } };
+	for (int i = 0; i < 3; i++)
+	{
+		D3D11_BOX box{ (UINT)points[i][0], (UINT)points[i][1], 0, (UINT)points[i][0] + 1, (UINT)points[i][1] + 1, 1 };
+		context->CopySubresourceRegion(staging, 0, (UINT)i, 0, 0, buffer, 0, &box);
+	}
+	D3D11_MAPPED_SUBRESOURCE mapped{};
+	if (FAILED(context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)))
+	{
+		g_pixelBroken = true;
+		return;
+	}
+	const unsigned char* data = (const unsigned char*)mapped.pData;
+	bool ok = true;
+	for (int i = 0; i < 3; i++)
+	{
+		int r = bgra ? data[i * 4 + 2] : data[i * 4], g = data[i * 4 + 1], b = bgra ? data[i * 4] : data[i * 4 + 2];
+		ok = ok && abs(r - 133) <= 8 && abs(g - 85) <= 8 && abs(b - 17) <= 8;
+	}
+	context->Unmap(staging, 0);
+	g_pixelOk = ok;
 }
 
 static void Draw(IDXGISwapChain* swap)
@@ -1612,6 +1868,12 @@ static void Draw(IDXGISwapChain* swap)
 		return;
 	D3D11_TEXTURE2D_DESC desc{};
 	buffer->GetDesc(&desc);
+	if (g_room == "rm_course_world" && g_onlineReady && !g_menuOpen && !g_pixelBroken)
+	{
+		static unsigned sampleCounter = 0;
+		if (sampleCounter++ % 2 == 0)
+			SampleButtonPixels(device, context, buffer, desc);
+	}
 	ID3D11RenderTargetView* target = nullptr;
 	HRESULT result = device->CreateRenderTargetView(buffer, nullptr, &target);
 	buffer->Release();
@@ -1937,6 +2199,84 @@ static void UpdateOnlineButton()
 	}
 }
 
+static int GoalCount()
+{
+	RValue object = Call("asset_get_index", { RValue("obj_player_goal_parent") });
+	if (object.ToInt32() < 0)
+		return 0;
+	return Call("instance_number", { object }).ToInt32();
+}
+
+// Mientras se espera, Mario se queda quieto en su punto de salida
+static void PinMario()
+{
+	RValue object = Call("asset_get_index", { RValue("obj_mario") });
+	if (Call("instance_number", { object }).ToInt32() < 1)
+		return;
+	RValue id = Call("instance_find", { object, RValue(0) });
+	if (!g_spawnSet)
+	{
+		g_spawnX = InstanceValue(id, "x");
+		g_spawnY = InstanceValue(id, "y");
+		g_spawnSet = true;
+	}
+	for (const char* name : { "hspeed", "vspeed", "x_speed" })
+		Call("variable_instance_set", { id, RValue(name), RValue(0.0) });
+	Call("variable_instance_set", { id, RValue("x"), RValue(g_spawnX) });
+	Call("variable_instance_set", { id, RValue("y"), RValue(g_spawnY) });
+}
+
+static void UpdateRace()
+{
+	if (!g_raceMode || g_role == 0 || g_room != "rm_guardabot_play")
+	{
+		if (g_racePhase != RACE_NONE || g_raceLoading)
+			RaceReset();
+		return;
+	}
+	ULONGLONG now = GetTickCount64();
+	switch (g_racePhase)
+	{
+	case RACE_WAITING:
+		PinMario();
+		if (g_role == 1)
+			HostCheckRaceStart();
+		else if (now - g_raceWaitStart > 25000)
+			RaceStartCountdown(3000); // por si se pierde el aviso del anfitrion
+		break;
+	case RACE_COUNTDOWN:
+		PinMario();
+		if (now >= g_raceGoAt)
+		{
+			g_racePhase = RACE_RUNNING;
+			g_raceStartedAt = now;
+			g_raceGoFlashUntil = now + 900;
+			g_raceBaseline = GoalCount(); // la meta cuenta solo si aparece algo nuevo
+			Log("Carrera iniciada (objetos de meta al empezar: " + std::to_string(g_raceBaseline) + ")");
+			Call("io_clear", {});
+		}
+		break;
+	case RACE_RUNNING:
+	{
+		static unsigned tick = 0;
+		if (!g_raceFinished && tick++ % 2 == 0 && GoalCount() > g_raceBaseline)
+		{
+			g_raceFinished = true;
+			g_raceFinalMs = (int)(now - g_raceStartedAt);
+			g_racePhase = RACE_DONE;
+			Log("Meta alcanzada a los " + std::to_string(g_raceFinalMs) + " ms");
+			if (g_role == 1)
+				HostHandleFinish(0, g_raceFinalMs);
+			else
+				SendTo(0, MSG_FINISH, std::to_string(g_raceFinalMs));
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
 static void UpdateCamera()
 {
 	g_cam.ok = false;
@@ -1979,11 +2319,19 @@ static void OnFrame(IDXGISwapChain* swap)
 				g_room = room;
 				g_roomEnteredAt = GetTickCount64();
 				g_onlineReady = false;
+				g_pixelOk = false;
 				Log("Sala: " + room);
 				if (g_role != 0)
 				{
 					if (room == "rm_guardabot_play")
+					{
 						levelCountdown = 90;
+						if (g_raceMode)
+						{
+							RaceReset();
+							g_raceLoading = true;
+						}
+					}
 					else if (g_role == 1)
 						g_lastLevel.clear();
 				}
@@ -1992,7 +2340,7 @@ static void OnFrame(IDXGISwapChain* swap)
 
 		ProcessNet();
 
-		if (g_menuOpen || g_chatOpen)
+		if (g_menuOpen || g_chatOpen || RaceBlocked())
 			Call("io_clear", {});
 
 		if (levelCountdown > 0 && --levelCountdown == 0 && g_role != 0)
@@ -2016,6 +2364,9 @@ static void OnFrame(IDXGISwapChain* swap)
 					AddChat("[Sistema] Nivel enviado a los demas");
 				}
 			}
+			g_raceLoading = false;
+			if (!snap.empty() && g_raceMode)
+				RaceBegin();
 		}
 
 		// Cada segundo se avisa en que nivel estamos (para el boton "Ir")
@@ -2039,6 +2390,7 @@ static void OnFrame(IDXGISwapChain* swap)
 
 		UpdatePlatforms();
 		UpdateOnlineButton();
+		UpdateRace();
 		if (g_role != 0)
 		{
 			if (frame % 3 == 0)
